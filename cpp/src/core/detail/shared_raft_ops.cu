@@ -13,6 +13,7 @@
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/ann_utils.cuh"
 #include "../../neighbors/detail/brute_force_kernels.hpp"
+#include "../../preprocessing/detail/rotation_matrix.cuh"
 #include "shared_primitives.hpp"
 #include "shared_primitives_kernels.hpp"
 
@@ -1042,3 +1043,20 @@ CUVS_EXPORT cudaError_t bf_csr_to_coo_i64(
 }
 
 }  // namespace cuvs::neighbors::detail
+
+// ---------------------------------------------------------------------------
+// 5. Preprocessing RAFT entry points (rotation matrix + PCA)
+// ---------------------------------------------------------------------------
+
+namespace cuvs::preprocessing::quantize::rabitq::detail {
+
+void launch_make_rotation_matrix_raw(raft::resources const& res,
+                                     uint64_t seed,
+                                     uint32_t dim,
+                                     float* P_out)
+{
+  cuvs::preprocessing::detail::make_rotation_matrix(
+    res, true, dim, dim, P_out, raft::random::RngState(seed));
+}
+
+}  // namespace cuvs::preprocessing::quantize::rabitq::detail

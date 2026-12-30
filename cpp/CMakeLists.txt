@@ -1490,11 +1490,9 @@ if(NOT BUILD_CPU_ONLY)
     src/preprocessing/quantize/binary.cu
     src/preprocessing/quantize/pq.cu
     src/preprocessing/quantize/bbq.cu
-    src/preprocessing/quantize/rabitq.cu
-    src/preprocessing/quantize/detail/rabitq/rotator.cu
-    src/preprocessing/quantize/detail/rabitq/rescale_search.cu
+    src/preprocessing/preprocessing_misc.cpp
     src/preprocessing/quantize/detail/rabitq/quantize.cu
-    src/preprocessing/quantize/detail/rabitq/pipeline.cu
+    src/preprocessing/quantize/detail/rabitq/rotator.cu
     src/preprocessing/spectral/spectral_embedding.cu
     src/preprocessing/pca/pca.cu
     ${select_k_inst_files}
@@ -1526,8 +1524,8 @@ if(NOT BUILD_CPU_ONLY)
     src/distance/distance_host.cpp PROPERTIES COMPILE_OPTIONS "-fno-visibility-inlines-hidden"
   )
   set_property(
-    SOURCE src/neighbors/graph_optimize_scann_host.cpp src/neighbors/ivf_pq/ivf_pq_common_host.cpp
-           src/neighbors/ivf_pq/ivf_pq_inst.cpp
+    SOURCE src/neighbors/graph_optimize_scann_host.cpp src/preprocessing/preprocessing_misc.cpp
+           src/neighbors/ivf_pq/ivf_pq_common_host.cpp src/neighbors/ivf_pq/ivf_pq_inst.cpp
     APPEND
     PROPERTY COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang>:-fno-visibility-inlines-hidden>"
   )

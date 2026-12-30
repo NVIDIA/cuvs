@@ -1,33 +1,58 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../../neighbors/detail/ann_utils.cuh"
-#include "./detail/rabitq/pipeline.cuh"
-#include "./detail/rabitq/quantize.cuh"
-#include "./detail/rabitq/rescale_search.cuh"
-#include "./detail/rabitq/rotator.cuh"
-
-#include <cuvs/preprocessing/quantize/rabitq.hpp>
-
-#include <raft/core/device_mdarray.hpp>
-#include <raft/core/error.hpp>
-#include <raft/core/host_mdspan.hpp>
-#include <raft/core/resource/cuda_stream.hpp>
-#include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/core/resource/device_properties.hpp>
-#include <raft/util/cuda_rt_essentials.hpp>
-
-#include <rmm/device_uvector.hpp>
-
-#include <cuda_runtime.h>
-
+#include "../core/detail/shared_primitives.hpp"
+#include "../neighbors/detail/ann_utils.cuh"
+#include "quantize/detail/rabitq/pipeline.cuh"
+#include "quantize/detail/rabitq/quantize.cuh"
+#include "quantize/detail/rabitq/rescale_search.cuh"
+#include "quantize/detail/rabitq/rotator.cuh"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cuda_runtime_api.h>
+#include <cusolverDn.h>
+#include <cusparse.h>
+#include <cuvs/core/dataset/bbq.hpp>
+#include <cuvs/distance/distance.hpp>
+#include <cuvs/neighbors/all_neighbors.hpp>
+#include <cuvs/preprocessing/pca.hpp>
+#include <cuvs/preprocessing/quantize/rabitq.hpp>
+#include <cuvs/preprocessing/spectral_embedding.hpp>
 #include <limits>
+#include <numeric>
 #include <optional>
+#include <raft/core/cublas_macros.hpp>
+#include <raft/core/cusolver_macros.hpp>
+#include <raft/core/cusparse_macros.hpp>
+#include <raft/core/device_coo_matrix.hpp>
+#include <raft/core/device_mdarray.hpp>
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/error.hpp>
+#include <raft/core/host_mdspan.hpp>
+#include <raft/core/resource/cublas_handle.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/cusolver_dn_handle.hpp>
+#include <raft/core/resource/cusparse_handle.hpp>
+#include <raft/core/resource/device_memory_resource.hpp>
+#include <raft/core/resource/device_properties.hpp>
+#include <raft/core/resource/dry_run_flag.hpp>
+#include <raft/core/resources.hpp>
+#include <raft/linalg/detail/cusolver_wrappers.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
+#include <raft/util/cudart_utils.hpp>
+#include <random>
+#include <rmm/device_scalar.hpp>
+#include <rmm/device_uvector.hpp>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace cuvs::preprocessing::quantize::rabitq {
 
@@ -633,3 +658,334 @@ void transform_residuals(
 }
 
 }  // namespace cuvs::preprocessing::quantize::rabitq
+
+namespace cuvs::preprocessing::quantize::rabitq::detail {
+
+void launch_make_rotation_matrix_raw(raft::resources const& res,
+                                     uint64_t seed,
+                                     uint32_t dim,
+                                     float* P_out);
+cudaError_t launch_pipeline_pad_rows_raw(
+  cudaStream_t stream, const float* d_src, float* d_dst, size_t N, size_t dim, size_t D);
+cudaError_t launch_pipeline_subtract_row_raw(
+  cudaStream_t stream, float* d_residuals, const float* d_centroid, size_t N, size_t D);
+cudaError_t launch_pipeline_rescale_sample_raw(cudaStream_t stream,
+                                               int block_size,
+                                               size_t shared_mem_size,
+                                               float* d_factors,
+                                               int rows,
+                                               int dim,
+                                               int ex_bits,
+                                               uint64_t seed,
+                                               int coarse_samples,
+                                               int fine_samples);
+
+void init_state_matmul(raft::resources const& res,
+                       uint64_t seed,
+                       raft::device_matrix_view<float, int64_t, raft::row_major> P_out)
+{
+  const int64_t D = P_out.extent(0);
+  RAFT_EXPECTS(D > 0 && D <= std::numeric_limits<uint16_t>::max(),
+               "rotator: matmul padded dimension must be in [1, 65535]");
+  launch_make_rotation_matrix_raw(res, seed, static_cast<uint32_t>(D), P_out.data_handle());
+}
+
+float get_const_scaling_factor(raft::resources const& res,
+                               size_t dim,
+                               size_t ex_bits,
+                               uint64_t seed,
+                               int coarse_samples,
+                               int fine_samples)
+{
+  constexpr long kConstNum = 100;
+
+  auto stream    = raft::resource::get_cuda_stream(res);
+  auto workspace = raft::resource::get_workspace_resource_ref(res);
+
+  rmm::device_uvector<float> d_factors(static_cast<size_t>(kConstNum), stream, workspace);
+
+  int block_size = 256;
+  if (dim <= 512) block_size = 128;
+  if (dim >= 1536) block_size = 512;
+
+  size_t shared_mem_size = (dim + 3 * block_size) * sizeof(float);
+
+  cudaDeviceProp const& prop = raft::resource::get_device_properties(res);
+  if (shared_mem_size > prop.sharedMemPerBlock) {
+    block_size      = 128;
+    shared_mem_size = (dim + 3 * block_size) * sizeof(float);
+  }
+
+  RAFT_CUDA_TRY(launch_pipeline_rescale_sample_raw(stream.get(),
+                                                   block_size,
+                                                   shared_mem_size,
+                                                   d_factors.data(),
+                                                   kConstNum,
+                                                   static_cast<int>(dim),
+                                                   static_cast<int>(ex_bits),
+                                                   seed,
+                                                   coarse_samples,
+                                                   fine_samples));
+
+  std::array<float, kConstNum> h_factors{};
+  RAFT_CUDA_TRY(cudaMemcpyAsync(h_factors.data(),
+                                d_factors.data(),
+                                sizeof(float) * kConstNum,
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  raft::resource::sync_stream(res);
+
+  const float sum = std::accumulate(h_factors.begin(), h_factors.end(), 0.0f);
+  return sum / kConstNum;
+}
+
+namespace {
+
+void pad_rows(
+  raft::resources const& res, const float* d_src, float* d_dst, size_t N, size_t dim, size_t D)
+{
+  RAFT_CUDA_TRY(launch_pipeline_pad_rows_raw(
+    raft::resource::get_cuda_stream(res).get(), d_src, d_dst, N, dim, D));
+}
+
+void pad_and_rotate(raft::resources const& res,
+                    raft::device_matrix_view<const float, int64_t, raft::row_major> src,
+                    rotator_view<const float> rotator,
+                    raft::device_matrix_view<float, int64_t, raft::row_major> dst)
+{
+  if (src.extent(1) == rotator.padded_dim) {
+    rotate(res, rotator, src, dst);
+    return;
+  }
+  auto stream      = raft::resource::get_cuda_stream(res);
+  const size_t N   = static_cast<size_t>(src.extent(0));
+  const size_t dim = static_cast<size_t>(src.extent(1));
+  const size_t D   = static_cast<size_t>(dst.extent(1));
+  if (supports_inplace_rotate(rotator)) {
+    pad_rows(res, src.data_handle(), dst.data_handle(), N, dim, D);
+    rotate(res, rotator, raft::make_const_mdspan(dst), dst);
+  } else {
+    rmm::device_uvector<float> d_tmp(
+      static_cast<size_t>(dst.size()), stream, raft::resource::get_workspace_resource_ref(res));
+    auto tmp =
+      raft::make_device_matrix_view<float, int64_t>(d_tmp.data(), dst.extent(0), dst.extent(1));
+    pad_rows(res, src.data_handle(), tmp.data_handle(), N, dim, D);
+    rotate(res, rotator, raft::make_const_mdspan(tmp), dst);
+  }
+}
+
+void prepare_residuals(raft::resources const& res,
+                       raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                       rotator_view<const float> rotator,
+                       std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                       raft::device_vector_view<float, int64_t> rotated_centroid,
+                       raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                       bool require_rotated_c)
+{
+  const int64_t D = rotator.padded_dim;
+  auto stream     = raft::resource::get_cuda_stream(res);
+  pad_and_rotate(res, data, rotator, residuals);
+  if (centroid.has_value()) {
+    pad_and_rotate(
+      res,
+      raft::make_device_matrix_view<const float, int64_t>(
+        centroid->data_handle(), 1, data.extent(1)),
+      rotator,
+      raft::make_device_matrix_view<float, int64_t>(rotated_centroid.data_handle(), 1, D));
+    RAFT_CUDA_TRY(launch_pipeline_subtract_row_raw(stream.get(),
+                                                   residuals.data_handle(),
+                                                   rotated_centroid.data_handle(),
+                                                   static_cast<size_t>(residuals.extent(0)),
+                                                   static_cast<size_t>(D)));
+  } else if (require_rotated_c) {
+    RAFT_CUDA_TRY(cudaMemsetAsync(
+      rotated_centroid.data_handle(), 0, static_cast<size_t>(D) * sizeof(float), stream.get()));
+  }
+}
+
+template <typename CodeT>
+void quantize_data_impl(raft::resources const& res,
+                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                        rotator_view<const float> rotator,
+                        std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                        raft::device_vector_view<float, int64_t> rotated_centroid,
+                        size_t ex_bits,
+                        float const_scaling_factor,
+                        bool use_fast,
+                        raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
+                        raft::device_vector_view<float, int64_t> delta,
+                        raft::device_vector_view<float, int64_t> vl,
+                        raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                        int delta_mode,
+                        int coarse_samples,
+                        int fine_samples)
+{
+  prepare_residuals(res, data, rotator, centroid, rotated_centroid, residuals, false);
+  quantize_fused_on_residuals(raft::resource::get_cuda_stream(res).get(),
+                              raft::make_const_mdspan(residuals),
+                              ex_bits,
+                              const_scaling_factor,
+                              use_fast,
+                              codes,
+                              delta,
+                              vl,
+                              delta_mode,
+                              coarse_samples,
+                              fine_samples);
+}
+
+template <typename CodeT>
+void quantize_data_full_impl(raft::resources const& res,
+                             raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                             rotator_view<const float> rotator,
+                             std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                             raft::device_vector_view<float, int64_t> rotated_centroid,
+                             size_t ex_bits,
+                             float const_scaling_factor,
+                             bool use_fast,
+                             raft::device_matrix_view<CodeT, int64_t, raft::row_major> codes,
+                             raft::device_matrix_view<float, int64_t, raft::row_major> factors,
+                             raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                             int coarse_samples,
+                             int fine_samples)
+{
+  prepare_residuals(res, data, rotator, centroid, rotated_centroid, residuals, true);
+  quantize_full_on_residuals(raft::resource::get_cuda_stream(res).get(),
+                             raft::make_const_mdspan(residuals),
+                             raft::make_const_mdspan(rotated_centroid),
+                             ex_bits,
+                             const_scaling_factor,
+                             use_fast,
+                             codes,
+                             factors,
+                             coarse_samples,
+                             fine_samples);
+}
+
+}  // namespace
+
+void quantize_data(raft::resources const& res,
+                   raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                   rotator_view<const float> rotator,
+                   std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                   raft::device_vector_view<float, int64_t> rotated_centroid,
+                   size_t ex_bits,
+                   float const_scaling_factor,
+                   bool use_fast,
+                   raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
+                   raft::device_vector_view<float, int64_t> delta,
+                   raft::device_vector_view<float, int64_t> vl,
+                   raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                   int delta_mode,
+                   int coarse_samples,
+                   int fine_samples)
+{
+  quantize_data_impl(res,
+                     data,
+                     rotator,
+                     centroid,
+                     rotated_centroid,
+                     ex_bits,
+                     const_scaling_factor,
+                     use_fast,
+                     codes,
+                     delta,
+                     vl,
+                     residuals,
+                     delta_mode,
+                     coarse_samples,
+                     fine_samples);
+}
+
+void quantize_data(raft::resources const& res,
+                   raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                   rotator_view<const float> rotator,
+                   std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                   raft::device_vector_view<float, int64_t> rotated_centroid,
+                   size_t ex_bits,
+                   float const_scaling_factor,
+                   bool use_fast,
+                   raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
+                   raft::device_vector_view<float, int64_t> delta,
+                   raft::device_vector_view<float, int64_t> vl,
+                   raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                   int delta_mode,
+                   int coarse_samples,
+                   int fine_samples)
+{
+  quantize_data_impl(res,
+                     data,
+                     rotator,
+                     centroid,
+                     rotated_centroid,
+                     ex_bits,
+                     const_scaling_factor,
+                     use_fast,
+                     codes,
+                     delta,
+                     vl,
+                     residuals,
+                     delta_mode,
+                     coarse_samples,
+                     fine_samples);
+}
+
+void quantize_data_full(raft::resources const& res,
+                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                        rotator_view<const float> rotator,
+                        std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                        raft::device_vector_view<float, int64_t> rotated_centroid,
+                        size_t ex_bits,
+                        float const_scaling_factor,
+                        bool use_fast,
+                        raft::device_matrix_view<uint16_t, int64_t, raft::row_major> codes,
+                        raft::device_matrix_view<float, int64_t, raft::row_major> factors,
+                        raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                        int coarse_samples,
+                        int fine_samples)
+{
+  quantize_data_full_impl(res,
+                          data,
+                          rotator,
+                          centroid,
+                          rotated_centroid,
+                          ex_bits,
+                          const_scaling_factor,
+                          use_fast,
+                          codes,
+                          factors,
+                          residuals,
+                          coarse_samples,
+                          fine_samples);
+}
+
+void quantize_data_full(raft::resources const& res,
+                        raft::device_matrix_view<const float, int64_t, raft::row_major> data,
+                        rotator_view<const float> rotator,
+                        std::optional<raft::device_vector_view<const float, int64_t>> centroid,
+                        raft::device_vector_view<float, int64_t> rotated_centroid,
+                        size_t ex_bits,
+                        float const_scaling_factor,
+                        bool use_fast,
+                        raft::device_matrix_view<uint8_t, int64_t, raft::row_major> codes,
+                        raft::device_matrix_view<float, int64_t, raft::row_major> factors,
+                        raft::device_matrix_view<float, int64_t, raft::row_major> residuals,
+                        int coarse_samples,
+                        int fine_samples)
+{
+  quantize_data_full_impl(res,
+                          data,
+                          rotator,
+                          centroid,
+                          rotated_centroid,
+                          ex_bits,
+                          const_scaling_factor,
+                          use_fast,
+                          codes,
+                          factors,
+                          residuals,
+                          coarse_samples,
+                          fine_samples);
+}
+
+}  // namespace cuvs::preprocessing::quantize::rabitq::detail

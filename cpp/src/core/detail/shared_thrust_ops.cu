@@ -12,6 +12,8 @@
 #include "../../neighbors/detail/ann_mapping.cuh"
 #include "../../neighbors/detail/cagra/graph_shared_optimize_kernels.hpp"
 #include "../../neighbors/ivf_flat/ivf_flat_helpers_kernels.hpp"
+#include "../../preprocessing/quantize/detail/rabitq/reductions.cuh"
+#include "../../preprocessing/quantize/detail/rabitq/tight_start_constants.cuh"
 #include "shared_primitives_kernels.hpp"
 #include "shared_thrust_ops.hpp"
 #include <cuvs/core/export.hpp>
@@ -446,6 +448,285 @@ cudaError_t launch_top_1_nn_float_init(void* output,
 }
 
 }  // namespace cuvs::distance::detail
+
+// ---------------------------------------------------------------------------
+// Preprocessing Thrust/CUB entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::preprocessing::quantize::rabitq::detail {
+namespace {
+
+__device__ __forceinline__ float evaluate_rescale_sample_warp(
+  const float* __restrict__ s_xp_norm, int D, int EX_BITS, float t, int lane_id)
+{
+  constexpr float kEps = 1e-5f;
+  const int max_code   = (1 << EX_BITS) - 1;
+  float numerator      = 0.0f;
+  float sqr_denom      = (lane_id == 0) ? static_cast<float>(D) * 0.25f : 0.0f;
+
+  for (int j = lane_id; j < D; j += 32) {
+    const float val     = fabsf(s_xp_norm[j]);
+    const int quantized = min(__float2int_rd(t * val + kEps), max_code);
+    numerator += (quantized + 0.5f) * val;
+    sqr_denom += quantized * quantized + quantized;
+  }
+
+  numerator = raft::warpReduce(numerator);
+  sqr_denom = raft::warpReduce(sqr_denom);
+  return numerator / sqrtf(sqr_denom);
+}
+
+__device__ float compute_best_rescale_parallel_raw(float* s_xp_norm,
+                                                   int D,
+                                                   int EX_BITS,
+                                                   float* reuse_space,
+                                                   int BlockSize,
+                                                   int n_coarse_samples,
+                                                   int n_fine_samples)
+{
+  const int tid     = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int nWarps  = BlockSize / 32;
+
+  constexpr float kEps = 1e-5f;
+  constexpr int kNEnum = 10;
+  int coarse_samples   = n_coarse_samples > 1 ? n_coarse_samples : 1;
+  int fine_samples     = n_fine_samples > 1 ? n_fine_samples : 1;
+  int coarse_denom     = coarse_samples > 1 ? coarse_samples - 1 : 1;
+  int fine_denom       = fine_samples > 1 ? fine_samples - 1 : 1;
+
+  float local_max = 0.0f;
+  for (int i = tid; i < D; i += BlockSize) {
+    local_max = fmaxf(local_max, fabsf(s_xp_norm[i]));
+  }
+
+  float* s_reduce = reuse_space;
+  s_reduce[tid]   = local_max;
+  __syncthreads();
+  for (int stride = BlockSize / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) { s_reduce[tid] = fmaxf(s_reduce[tid], s_reduce[tid + stride]); }
+    __syncthreads();
+  }
+  __shared__ float max_o_shared;
+  if (tid == 0) { max_o_shared = s_reduce[0]; }
+  __syncthreads();
+  const float max_o = max_o_shared;
+  if (max_o < kEps) { return 1.0f; }
+
+  const float t_end   = static_cast<float>((1 << EX_BITS) - 1 + kNEnum) / max_o;
+  const float t_start = t_end * d_kTightStart_opt[EX_BITS];
+
+  float* s_warp_ip = reuse_space + BlockSize;
+  float* s_warp_t  = s_warp_ip + nWarps;
+
+  __shared__ float s_best_t;
+
+  float best_coarse_ip = 0.0f;
+  float best_coarse_t  = t_start;
+  for (int base = 0; base < coarse_samples; base += nWarps) {
+    const int si = base + warp_id;
+    const float tc =
+      (si < coarse_samples) ? t_start + (t_end - t_start) * si / coarse_denom : t_start;
+    const float ip = (si < coarse_samples)
+                       ? evaluate_rescale_sample_warp(s_xp_norm, D, EX_BITS, tc, lane_id)
+                       : 0.0f;
+    if (lane_id == 0 && ip > best_coarse_ip) {
+      best_coarse_ip = ip;
+      best_coarse_t  = tc;
+    }
+  }
+
+  if (lane_id == 0) {
+    s_warp_ip[warp_id] = best_coarse_ip;
+    s_warp_t[warp_id]  = best_coarse_t;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    float ip = (lane_id < nWarps) ? s_warp_ip[lane_id] : -1.0f;
+    float tc = (lane_id < nWarps) ? s_warp_t[lane_id] : 0.0f;
+    for (int s = 16; s > 0; s >>= 1) {
+      float oi = __shfl_down_sync(0xFFFFFFFFu, ip, s);
+      float ot = __shfl_down_sync(0xFFFFFFFFu, tc, s);
+      if (oi > ip) {
+        ip = oi;
+        tc = ot;
+      }
+    }
+    if (lane_id == 0) { s_best_t = tc; }
+  }
+  __syncthreads();
+
+  const float center_t   = s_best_t;
+  const float range      = (t_end - t_start) / coarse_samples;
+  const float fine_start = fmaxf(t_start, center_t - range);
+  const float fine_end   = fminf(t_end, center_t + range);
+
+  float best_fine_ip = 0.0f;
+  float best_fine_t  = center_t;
+  for (int base = 0; base < fine_samples; base += nWarps) {
+    const int si = base + warp_id;
+    const float tf =
+      (si < fine_samples) ? fine_start + (fine_end - fine_start) * si / fine_denom : center_t;
+    const float ip =
+      (si < fine_samples) ? evaluate_rescale_sample_warp(s_xp_norm, D, EX_BITS, tf, lane_id) : 0.0f;
+    if (lane_id == 0 && ip > best_fine_ip) {
+      best_fine_ip = ip;
+      best_fine_t  = tf;
+    }
+  }
+
+  if (lane_id == 0) {
+    s_warp_ip[warp_id] = best_fine_ip;
+    s_warp_t[warp_id]  = best_fine_t;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    float ip = (lane_id < nWarps) ? s_warp_ip[lane_id] : -1.0f;
+    float tf = (lane_id < nWarps) ? s_warp_t[lane_id] : 0.0f;
+    for (int s = 16; s > 0; s >>= 1) {
+      float oi = __shfl_down_sync(0xFFFFFFFFu, ip, s);
+      float ot = __shfl_down_sync(0xFFFFFFFFu, tf, s);
+      if (oi > ip) {
+        ip = oi;
+        tf = ot;
+      }
+    }
+    if (lane_id == 0) { s_best_t = tf; }
+  }
+  __syncthreads();
+
+  return s_best_t;
+}
+
+__global__ void rabitq_rescale_sample_kernel(float* __restrict__ output_factors,
+                                             int rows,
+                                             int cols,
+                                             int ex_bits,
+                                             unsigned long long seed,
+                                             int coarse_samples,
+                                             int fine_samples)
+{
+  const int row_id = blockIdx.x;
+  if (row_id >= rows) return;
+
+  const int tid        = threadIdx.x;
+  const int block_size = blockDim.x;
+
+  extern __shared__ float shared_mem[];
+  float* row_data    = shared_mem;
+  float* reuse_space = &row_data[cols];
+
+  const uint64_t thread_seq =
+    static_cast<uint64_t>(row_id) * static_cast<uint64_t>(block_size) + tid;
+  uint2 key;
+  key.x                  = static_cast<uint32_t>(seed & 0xFFFFFFFFu);
+  key.y                  = static_cast<uint32_t>(seed >> 32);
+  constexpr float kScale = 2.3283064365386963e-10f;
+  constexpr float kTwoPi = 6.2831853071795864769f;
+
+  uint32_t ctr_idx = 0;
+  float local_sum  = 0.0f;
+  for (int i = tid; i < cols; i += 2 * block_size) {
+    uint4 ctr;
+    ctr.x           = static_cast<uint32_t>(thread_seq & 0xFFFFFFFFu);
+    ctr.y           = static_cast<uint32_t>(thread_seq >> 32);
+    ctr.z           = ctr_idx++;
+    ctr.w           = 0u;
+    const uint4 r   = curand_Philox4x32_10(ctr, key);
+    const float u1  = (static_cast<float>(r.x) + 0.5f) * kScale;
+    const float u2  = (static_cast<float>(r.y) + 0.5f) * kScale;
+    const float rad = sqrtf(-2.0f * logf(u1));
+    float s, c;
+    sincosf(kTwoPi * u2, &s, &c);
+    const float z0 = rad * c;
+    const float z1 = rad * s;
+
+    row_data[i] = z0;
+    local_sum += z0 * z0;
+    if (i + block_size < cols) {
+      row_data[i + block_size] = z1;
+      local_sum += z1 * z1;
+    }
+  }
+
+  float total_sum = 0.0f;
+  if (block_size == 128) {
+    total_sum = blockred::blockAllReduceSum<128>(local_sum);
+  } else if (block_size == 256) {
+    total_sum = blockred::blockAllReduceSum<256>(local_sum);
+  } else {
+    total_sum = blockred::blockAllReduceSum<512>(local_sum);
+  }
+  const float inv_norm = rsqrtf(total_sum);
+
+  for (int i = tid; i < cols; i += block_size) {
+    row_data[i] = fabsf(row_data[i] * inv_norm);
+  }
+  __syncthreads();
+
+  const float rescale_factor = compute_best_rescale_parallel_raw(
+    row_data, cols, ex_bits, reuse_space, block_size, coarse_samples, fine_samples);
+
+  if (tid == 0) { output_factors[row_id] = rescale_factor; }
+}
+
+}  // namespace
+
+cudaError_t launch_pipeline_rescale_sample_raw(cudaStream_t stream,
+                                               int block_size,
+                                               size_t shared_mem_size,
+                                               float* d_factors,
+                                               int rows,
+                                               int dim,
+                                               int ex_bits,
+                                               uint64_t seed,
+                                               int coarse_samples,
+                                               int fine_samples)
+{
+  if (shared_mem_size > 48000) {
+    cudaError_t err = cudaFuncSetAttribute(
+      rabitq_rescale_sample_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_mem_size);
+    if (err != cudaSuccess) { return err; }
+  }
+  rabitq_rescale_sample_kernel<<<rows, block_size, shared_mem_size, stream>>>(
+    d_factors, rows, dim, ex_bits, seed, coarse_samples, fine_samples);
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_pipeline_pad_rows_raw(
+  cudaStream_t stream, const float* d_src, float* d_dst, size_t N, size_t dim, size_t D)
+{
+  const size_t total = N * D;
+  if (total == 0) { return cudaSuccess; }
+  thrust::tabulate(rmm::exec_policy_nosync(stream),
+                   d_dst,
+                   d_dst + total,
+                   [d_src, dim, D] __device__(size_t idx) -> float {
+                     const size_t row = idx / D;
+                     const size_t col = idx % D;
+                     return (col < dim) ? d_src[row * dim + col] : 0.0f;
+                   });
+  return cudaPeekAtLastError();
+}
+
+cudaError_t launch_pipeline_subtract_row_raw(
+  cudaStream_t stream, float* d_residuals, const float* d_centroid, size_t N, size_t D)
+{
+  const size_t total = N * D;
+  if (total == 0) { return cudaSuccess; }
+  thrust::for_each(rmm::exec_policy_nosync(stream),
+                   cuda::counting_iterator<size_t>(0),
+                   cuda::counting_iterator<size_t>(total),
+                   [d_residuals, d_centroid, D] __device__(size_t idx) {
+                     d_residuals[idx] -= d_centroid[idx % D];
+                   });
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::preprocessing::quantize::rabitq::detail
 
 // ---------------------------------------------------------------------------
 // Cluster Thrust/CUB entry points
