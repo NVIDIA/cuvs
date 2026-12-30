@@ -1534,8 +1534,14 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ball_cover/detail/ball_cover/registers_eps_pass_euclidean.cu
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_one.cu
     src/neighbors/ball_cover/detail/ball_cover/registers_pass_two.cu
-    src/neighbors/brute_force.cu
-    src/neighbors/brute_force_serialize.cu
+    src/neighbors/brute_force_select_f32_unexp.cu
+    src/neighbors/brute_force_select_f32_exp.cu
+    src/neighbors/brute_force_select_f16_unexp.cu
+    src/neighbors/brute_force_knn_merge_parts_i64.cu
+    src/neighbors/brute_force_knn_merge_parts_u32.cu
+    src/neighbors/neighbors_ivf_small_kernels.cu
+    src/neighbors/neighbors_misc_host.cpp
+    src/neighbors/ivf_host_misc.cpp
     src/neighbors/cagra_build_inst.cpp
     src/neighbors/cagra_merge_inst.cpp
     src/neighbors/cagra_serialize_inst.cpp
@@ -1593,7 +1599,6 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_sq/ivf_sq_build_extend_half_uint8_t_int64_t.cu
     src/neighbors/ivf_sq/ivf_sq_search_uint8_t_int64_t.cu
     src/neighbors/ivf_sq/ivf_sq_serialize_uint8_t.cu
-    src/neighbors/knn_merge_parts.cu
     src/neighbors/nn_descent.cu
     ${nn_descent_inst_files}
     src/neighbors/nn_descent_gnnd_inst.cu
@@ -1604,7 +1609,6 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/scann/scann_serialize_float.cu
     src/neighbors/sample_filter.cu
     src/neighbors/tiered_index.cu
-    src/neighbors/sparse_brute_force.cu
     ${vamana_build_inst_files}
     src/neighbors/vamana_codebooks.cu
     ${vamana_serialize_inst_files}

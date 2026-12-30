@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -14,14 +14,25 @@
 
 #include "MergeNetworkUtils.cuh"
 #include "StaticUtils.h"
-#include <raft/util/cuda_utils.cuh>
+#include <cuda_runtime.h>
 
 namespace cuvs::neighbors::detail::faiss_select {
 
-// Import raft utilities needed by this file
-using raft::shfl;
-using raft::shfl_xor;
-using raft::WarpSize;
+__device__ __forceinline__ int laneId() { return static_cast<int>(threadIdx.x & 31u); }
+
+template <typename T>
+__device__ __forceinline__ T shfl(T val, int src_lane, int width = 32)
+{
+  return __shfl_sync(0xffffffffu, val, src_lane, width);
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_xor(T val, int lane_mask, int width = 32)
+{
+  return __shfl_xor_sync(0xffffffffu, val, lane_mask, width);
+}
+
+__device__ __forceinline__ void warpFence() { __syncwarp(); }
 
 //
 // This file contains functions to:
@@ -97,7 +108,7 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v)
   static_assert(utils::isPowerOf2(L), "L must be a power-of-2");
   static_assert(L <= WarpSize / 2, "merge list size must be <= 16");
 
-  int laneId = raft::laneId();
+  int laneId = faiss_select::laneId();
 
   if (!IsBitonic) {
     // Reverse the first comparison stage.
@@ -124,8 +135,7 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v)
     }
   }
 
-#pragma unroll
-  for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+  auto merge_step = [&](int stride) {
     K otherK = shfl_xor(k, stride);
     V otherV = shfl_xor(v, stride);
 
@@ -141,6 +151,18 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v)
       bool s = small ? Comp::lt(k, otherK) : Comp::gt(k, otherK);
       assign(s, k, otherK);
       assign(s, v, otherV);
+    }
+  };
+
+  if constexpr (L >= 4) {
+#pragma unroll 1
+    for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+      merge_step(stride);
+    }
+  } else {
+#pragma unroll
+    for (int stride = IsBitonic ? L : L / 2; stride > 0; stride /= 2) {
+      merge_step(stride);
     }
   }
 }
@@ -184,43 +206,8 @@ struct BitonicMergeStep<K, V, N, Dir, Comp, Low, true> {
       swap(s, va, vb);
     }
 
-    {
-      K newK[N / 2];
-      V newV[N / 2];
-
-#pragma unroll
-      for (int i = 0; i < N / 2; ++i) {
-        newK[i] = k[i];
-        newV[i] = v[i];
-      }
-
-      BitonicMergeStep<K, V, N / 2, Dir, Comp, true, true>::merge(newK, newV);
-
-#pragma unroll
-      for (int i = 0; i < N / 2; ++i) {
-        k[i] = newK[i];
-        v[i] = newV[i];
-      }
-    }
-
-    {
-      K newK[N / 2];
-      V newV[N / 2];
-
-#pragma unroll
-      for (int i = 0; i < N / 2; ++i) {
-        newK[i] = k[i + N / 2];
-        newV[i] = v[i + N / 2];
-      }
-
-      BitonicMergeStep<K, V, N / 2, Dir, Comp, false, true>::merge(newK, newV);
-
-#pragma unroll
-      for (int i = 0; i < N / 2; ++i) {
-        k[i + N / 2] = newK[i];
-        v[i + N / 2] = newV[i];
-      }
-    }
+    BitonicMergeStep<K, V, N / 2, Dir, Comp, true, true>::merge(k, v);
+    BitonicMergeStep<K, V, N / 2, Dir, Comp, false, true>::merge(k + N / 2, v + N / 2);
   }
 };
 
@@ -462,42 +449,9 @@ struct BitonicSortStep {
     constexpr int kSizeA = N / 2;
     constexpr int kSizeB = N - kSizeA;
 
-    K aK[kSizeA];
-    V aV[kSizeA];
-
-#pragma unroll
-    for (int i = 0; i < kSizeA; ++i) {
-      aK[i] = k[i];
-      aV[i] = v[i];
-    }
-
-    BitonicSortStep<K, V, kSizeA, Dir, Comp>::sort(aK, aV);
-
-    K bK[kSizeB];
-    V bV[kSizeB];
-
-#pragma unroll
-    for (int i = 0; i < kSizeB; ++i) {
-      bK[i] = k[i + kSizeA];
-      bV[i] = v[i + kSizeA];
-    }
-
-    BitonicSortStep<K, V, kSizeB, Dir, Comp>::sort(bK, bV);
-
-    // Merge halves
-    warpMergeAnyRegisters<K, V, kSizeA, kSizeB, Dir, Comp>(aK, aV, bK, bV);
-
-#pragma unroll
-    for (int i = 0; i < kSizeA; ++i) {
-      k[i] = aK[i];
-      v[i] = aV[i];
-    }
-
-#pragma unroll
-    for (int i = 0; i < kSizeB; ++i) {
-      k[i + kSizeA] = bK[i];
-      v[i + kSizeA] = bV[i];
-    }
+    BitonicSortStep<K, V, kSizeA, Dir, Comp>::sort(k, v);
+    BitonicSortStep<K, V, kSizeB, Dir, Comp>::sort(k + kSizeA, v + kSizeA);
+    warpMergeAnyRegisters<K, V, kSizeA, kSizeB, Dir, Comp>(k, v, k + kSizeA, v + kSizeA);
   }
 };
 

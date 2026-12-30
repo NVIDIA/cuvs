@@ -7,6 +7,9 @@
 #include "../../distance/top_1_nn_double_kernels.hpp"
 #include "../../distance/top_1_nn_float_internal.hpp"
 #include "../../distance/unfused_distance_nn.cuh"
+#include "../../neighbors/detail/ann_mapping.cuh"
+#include "../../neighbors/detail/ann_utils.cuh"
+#include "../../neighbors/detail/brute_force_kernels.hpp"
 #include "shared_primitives.hpp"
 #include "shared_primitives_kernels.hpp"
 
@@ -503,3 +506,80 @@ template void csr_dense_spmm<double>(raft::resources const&,
                                      dense_output_matrix_view_t<double>);
 
 }  // namespace cuvs::distance::kernels::detail
+
+// ---------------------------------------------------------------------------
+// 4. Neighbors IVF / Brute-Force RAFT entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::neighbors::detail {
+namespace {
+
+template <typename T>
+void bf_masked_matmul_impl(raft::resources const& res,
+                           raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+                           raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
+                           const uint32_t* mask_bits,
+                           bool is_bitmap,
+                           raft::device_csr_matrix_view<float, int64_t, int64_t, int64_t> csr)
+{
+  const int64_t m = queries.extent(0);
+  const int64_t n = dataset.extent(0);
+  if (m == 0 || n == 0 || csr.structure_view().get_nnz() == 0) { return; }
+  if (is_bitmap) {
+    raft::core::bitmap_view<const uint32_t, int64_t> bitmap(mask_bits, m, n);
+    raft::sparse::linalg::masked_matmul(res, queries, dataset, bitmap, csr);
+  } else {
+    raft::core::bitset_view<const uint32_t, int64_t> bitset(mask_bits, n);
+    raft::sparse::linalg::masked_matmul(res, queries, dataset, bitset, csr);
+  }
+}
+
+}  // namespace
+
+CUVS_EXPORT cudaError_t bf_transpose_half(raft::resources const& handle,
+                                          const half* in,
+                                          half* out,
+                                          int64_t n_rows,
+                                          int64_t n_cols,
+                                          cudaStream_t)
+{
+  if (n_rows <= 0 || n_cols <= 0) { return cudaSuccess; }
+  // Input is (n_rows x n_cols) col-major == (n_cols x n_rows) row-major.
+  raft::linalg::transpose(
+    handle,
+    raft::make_device_matrix_view<const half, int64_t, raft::row_major>(in, n_cols, n_rows),
+    raft::make_device_matrix_view<half, int64_t, raft::row_major>(out, n_rows, n_cols));
+  return cudaPeekAtLastError();
+}
+
+CUVS_EXPORT void bf_masked_matmul_f32(
+  raft::resources const& res,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> queries,
+  raft::device_matrix_view<const float, int64_t, raft::row_major> dataset,
+  const uint32_t* mask_bits,
+  bool is_bitmap,
+  raft::device_csr_matrix_view<float, int64_t, int64_t, int64_t> csr)
+{
+  bf_masked_matmul_impl<float>(res, queries, dataset, mask_bits, is_bitmap, csr);
+}
+
+CUVS_EXPORT void bf_masked_matmul_f16(
+  raft::resources const& res,
+  raft::device_matrix_view<const half, int64_t, raft::row_major> queries,
+  raft::device_matrix_view<const half, int64_t, raft::row_major> dataset,
+  const uint32_t* mask_bits,
+  bool is_bitmap,
+  raft::device_csr_matrix_view<float, int64_t, int64_t, int64_t> csr)
+{
+  bf_masked_matmul_impl<half>(res, queries, dataset, mask_bits, is_bitmap, csr);
+}
+
+CUVS_EXPORT cudaError_t bf_csr_to_coo_i64(
+  const int64_t* indptr, int64_t n_rows, int64_t* rows, int64_t nnz, cudaStream_t stream)
+{
+  if (n_rows <= 0 || nnz <= 0) { return cudaSuccess; }
+  raft::sparse::convert::csr_to_coo(indptr, n_rows, rows, nnz, stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::detail

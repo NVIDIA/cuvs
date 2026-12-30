@@ -442,6 +442,23 @@ cudaError_t launch_top_1_nn_float_init(void* output,
 
 }  // namespace cuvs::distance::detail
 
+// ---------------------------------------------------------------------------
+// Neighbors small Thrust/CUB entry points
+// ---------------------------------------------------------------------------
+
+namespace cuvs::neighbors::detail {
+
+cudaError_t launch_iota_fill_block(int* indices, int nrows, int ncols, cudaStream_t stream)
+{
+  if (nrows <= 0 || ncols <= 0) { return cudaSuccess; }
+  const size_t total = static_cast<size_t>(nrows) * static_cast<size_t>(ncols);
+  cuvs::core::detail::shared_ops::fill_modulo_u32(
+    reinterpret_cast<uint32_t*>(indices), total, static_cast<size_t>(ncols), stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::detail
+
 namespace cuvs::core::detail::shared_ops {
 
 void landmark_lower_bound_i64(
@@ -650,3 +667,39 @@ CUVS_EXPORT cudaError_t launch_any_non_finite_float(cudaStream_t stream,
 }
 
 }  // namespace cuvs::neighbors::cagra::detail
+
+namespace cuvs::neighbors::detail {
+namespace {
+
+struct pow_abs_op {
+  float p;
+  __device__ __forceinline__ float operator()(float v) const { return powf(fabsf(v), p); }
+};
+
+}  // namespace
+
+CUVS_EXPORT cudaError_t bf_pow_abs_inplace(float* dist, int64_t n, float p, cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  thrust::transform(
+    rmm::exec_policy_nosync(cuda::stream_ref{stream}), dist, dist + n, dist, pow_abs_op{p});
+  return cudaPeekAtLastError();
+}
+
+CUVS_EXPORT cudaError_t
+bf_gather_f32(const float* src, const int64_t* idx, float* dst, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::gather_f32_i64(dst, src, idx, static_cast<size_t>(n), stream);
+  return cudaPeekAtLastError();
+}
+
+CUVS_EXPORT cudaError_t
+bf_gather_i64(const int64_t* src, const int64_t* idx, int64_t* dst, int64_t n, cudaStream_t stream)
+{
+  if (n <= 0) { return cudaSuccess; }
+  cuvs::core::detail::shared_ops::gather_i64_i64(dst, src, idx, static_cast<size_t>(n), stream);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::detail

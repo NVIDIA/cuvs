@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -15,13 +15,11 @@
 #include "MergeNetworkUtils.cuh"
 #include "StaticUtils.h"
 
-#include <cuda.h>
-#include <raft/util/cuda_dev_essentials.cuh>
+#include <cuda_runtime.h>
 
 namespace cuvs::neighbors::detail::faiss_select {
 
-// Import raft utilities needed by this file
-using raft::WarpSize;
+inline constexpr int WarpSize = 32;
 
 // Merge pairs of lists smaller than blockDim.x (NumThreads)
 template <int NumThreads,
@@ -81,7 +79,7 @@ inline __device__ void blockMergeSmall(K* listK, V* listV)
 
   __syncthreads();
 
-#pragma unroll
+#pragma unroll 1
   for (int stride = L / 2; stride > 0; stride /= 2) {
     int pos = 2 * tid - (tid & (stride - 1));
 
@@ -127,10 +125,7 @@ inline __device__ void blockMergeLarge(K* listK, V* listV)
   // per each stride.
   constexpr int kLoopPerThread = L / NumThreads;
 
-  // It's not a bitonic merge, both lists are in the same direction,
-  // so handle the first swap assuming the second list is reversed
-#pragma unroll
-  for (int loop = 0; loop < kLoopPerThread; ++loop) {
+  auto first_swap = [&](int loop) {
     int tid    = loop * NumThreads + threadIdx.x;
     int pos    = L - 1 - tid;
     int stride = 2 * tid + 1;
@@ -146,52 +141,55 @@ inline __device__ void blockMergeLarge(K* listK, V* listV)
     V vb                = listV[pos + stride];
     listV[pos]          = swap ? vb : va;
     listV[pos + stride] = swap ? va : vb;
+  };
 
-    // FIXME: is this a CUDA 9 compiler bug?
-    // K& ka = listK[pos];
-    // K& kb = listK[pos + stride];
-
-    // bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-    // swap(s, ka, kb);
-
-    // V& va = listV[pos];
-    // V& vb = listV[pos + stride];
-    // swap(s, va, vb);
+  // It's not a bitonic merge, both lists are in the same direction,
+  // so handle the first swap assuming the second list is reversed
+  if constexpr (kLoopPerThread >= 4) {
+#pragma unroll 1
+    for (int loop = 0; loop < kLoopPerThread; ++loop) {
+      first_swap(loop);
+    }
+  } else {
+#pragma unroll
+    for (int loop = 0; loop < kLoopPerThread; ++loop) {
+      first_swap(loop);
+    }
   }
 
   __syncthreads();
 
   constexpr int kSecondLoopPerThread = FullMerge ? kLoopPerThread : kLoopPerThread / 2;
 
-#pragma unroll
+  auto step_swap = [&](int stride, int loop) {
+    int tid = loop * NumThreads + threadIdx.x;
+    int pos = 2 * tid - (tid & (stride - 1));
+
+    K ka = listK[pos];
+    K kb = listK[pos + stride];
+
+    bool swap           = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
+    listK[pos]          = swap ? kb : ka;
+    listK[pos + stride] = swap ? ka : kb;
+
+    V va                = listV[pos];
+    V vb                = listV[pos + stride];
+    listV[pos]          = swap ? vb : va;
+    listV[pos + stride] = swap ? va : vb;
+  };
+
+#pragma unroll 1
   for (int stride = L / 2; stride > 0; stride /= 2) {
+    if constexpr (kSecondLoopPerThread >= 4) {
+#pragma unroll 1
+      for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {
+        step_swap(stride, loop);
+      }
+    } else {
 #pragma unroll
-    for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {
-      int tid = loop * NumThreads + threadIdx.x;
-      int pos = 2 * tid - (tid & (stride - 1));
-
-      K ka = listK[pos];
-      K kb = listK[pos + stride];
-
-      bool swap           = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      listK[pos]          = swap ? kb : ka;
-      listK[pos + stride] = swap ? ka : kb;
-
-      V va                = listV[pos];
-      V vb                = listV[pos + stride];
-      listV[pos]          = swap ? vb : va;
-      listV[pos + stride] = swap ? va : vb;
-
-      // FIXME: is this a CUDA 9 compiler bug?
-      // K& ka = listK[pos];
-      // K& kb = listK[pos + stride];
-
-      // bool s = Dir ? Comp::gt(ka, kb) : Comp::lt(ka, kb);
-      // swap(s, ka, kb);
-
-      // V& va = listV[pos];
-      // V& vb = listV[pos + stride];
-      // swap(s, va, vb);
+      for (int loop = 0; loop < kSecondLoopPerThread; ++loop) {
+        step_swap(stride, loop);
+      }
     }
 
     __syncthreads();

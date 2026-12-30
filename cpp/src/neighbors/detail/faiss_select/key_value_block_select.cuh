@@ -1,6 +1,6 @@
 /**
  * SPDX-FileCopyrightText: Copyright (c) Facebook, Inc. and its affiliates.
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -14,12 +14,15 @@
 
 #include "MergeNetworkUtils.cuh"
 #include "Select.cuh"
+#include <raft/core/kvp.hpp>
 
 // TODO: Need to think further about the impact (and new boundaries created) on the registers
 // because this will change the max k that can be processed. One solution might be to break
 // up k into multiple batches for larger k.
 
 namespace cuvs::neighbors::detail::faiss_select {
+
+using raft::KeyValuePair;
 
 // `Dir` true, produce largest values.
 // `Dir` false, produce smallest values.
@@ -57,7 +60,7 @@ struct KeyValueBlockSelect {
       threadV[i].value = initVv;
     }
 
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
     int warpId = threadIdx.x / WarpSize;
     warpK      = sharedK + warpId * kTotalWarpSortSize;
     warpV      = sharedV + warpId * kTotalWarpSortSize;
@@ -91,14 +94,14 @@ struct KeyValueBlockSelect {
     }
   }
 
-  __device__ inline void checkThreadQ()
+  __device__ inline void checkThreadQ(bool force_merge = false)
   {
-    bool needSort = (numVals == NumThreadQ);
+    bool needSort = force_merge || (numVals == NumThreadQ);
 
 #if CUDA_VERSION >= 9000
     needSort = __any_sync(0xffffffff, needSort);
 #else
-    needSort = __any(needSort);
+    needSort = __any_sync(0xffffffffu, needSort);
 #endif
 
     if (!needSort) {
@@ -132,7 +135,7 @@ struct KeyValueBlockSelect {
   /// list across both
   __device__ inline void mergeWarpQ()
   {
-    int laneId = raft::laneId();
+    int laneId = faiss_select::laneId();
 
     // Sort all of the per-thread queues
     warpSortAnyRegisters<K, KeyValuePair<K, V>, NumThreadQ, !Dir, Comp>(threadK, threadV);
@@ -175,12 +178,8 @@ struct KeyValueBlockSelect {
     checkThreadQ();
   }
 
-  __device__ inline void reduce()
+  __device__ inline void finalBlockMerge()
   {
-    // Have all warps dump and merge their queues; this will produce
-    // the final per-warp results
-    mergeWarpQ();
-
     // block-wide dep; thus far, all warps have been completely
     // independent
     __syncthreads();
@@ -192,6 +191,14 @@ struct KeyValueBlockSelect {
       sharedK, sharedV);
 
     // The block-wide merge has a trailing syncthreads
+  }
+
+  __device__ inline void reduce()
+  {
+    // Have all warps dump and merge their queues; this will produce
+    // the final per-warp results
+    mergeWarpQ();
+    finalBlockMerge();
   }
 
   // Default element key

@@ -23,6 +23,35 @@
 #include <limits>
 #include <type_traits>
 
+namespace cuvs::neighbors::detail {
+namespace {
+
+__global__ void csr_row_slice_indptr_shift_kernel(
+  const int* indptr, int* indptr_out, int start_row, int n_elems, int start_offset)
+{
+  const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n_elems) { indptr_out[i] = indptr[start_row + i] - start_offset; }
+}
+
+}  // namespace
+
+cudaError_t launch_csr_row_slice_indptr_shift(const int* indptr,
+                                              int* indptr_out,
+                                              int start_row,
+                                              int n_elems,
+                                              int start_offset,
+                                              cudaStream_t stream)
+{
+  if (n_elems <= 0) { return cudaSuccess; }
+  constexpr int kBlock = 256;
+  const int grid       = (n_elems + kBlock - 1) / kBlock;
+  csr_row_slice_indptr_shift_kernel<<<grid, kBlock, 0, stream>>>(
+    indptr, indptr_out, start_row, n_elems, start_offset);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace cuvs::neighbors::detail
+
 namespace cuvs::neighbors::cagra::detail {
 
 namespace {

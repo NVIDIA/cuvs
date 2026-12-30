@@ -4,10 +4,10 @@
  */
 
 #pragma once
-#include "../../distance/sparse_distance.cuh"
 #include <cuvs/distance/distance.hpp>
 
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
+#include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
@@ -15,18 +15,22 @@
 #include <cuvs/neighbors/knn_merge_parts.hpp>
 #include <cuvs/selection/select_k.hpp>
 
-#include <raft/sparse/coo.hpp>
-#include <raft/sparse/csr.hpp>
-#include <raft/sparse/detail/utils.h>
-#include <raft/sparse/op/slice.cuh>
-#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
 
 #include <algorithm>
 
 namespace cuvs::neighbors::detail {
+
+cudaError_t launch_csr_row_slice_indptr_shift(const int* indptr,
+                                              int* indptr_out,
+                                              int start_row,
+                                              int n_elems,
+                                              int start_offset,
+                                              cudaStream_t stream);
+cudaError_t launch_iota_fill_block(int* indices, int nrows, int ncols, cudaStream_t stream);
 
 template <typename value_idx, typename value_t>
 struct csr_batcher_t {
@@ -60,26 +64,24 @@ struct csr_batcher_t {
 
   value_idx get_batch_csr_indptr_nnz(value_idx* batch_indptr, cudaStream_t stream)
   {
-    raft::sparse::op::csr_row_slice_indptr(batch_start_,
-                                           batch_stop_,
-                                           csr_indptr_,
-                                           batch_indptr,
-                                           &batch_csr_start_offset_,
-                                           &batch_csr_stop_offset_,
-                                           stream);
+    raft::update_host(&batch_csr_start_offset_, csr_indptr_ + batch_start_, 1, stream);
+    raft::update_host(&batch_csr_stop_offset_, csr_indptr_ + batch_stop_ + 1, 1, stream);
+    RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+    RAFT_CUDA_TRY(launch_csr_row_slice_indptr_shift(csr_indptr_,
+                                                    batch_indptr,
+                                                    batch_start_,
+                                                    (batch_stop_ + 2) - batch_start_,
+                                                    batch_csr_start_offset_,
+                                                    stream));
 
     return batch_csr_stop_offset_ - batch_csr_start_offset_;
   }
 
   void get_batch_csr_indices_data(value_idx* csr_indices, value_t* csr_data, cudaStream_t stream)
   {
-    raft::sparse::op::csr_row_slice_populate(batch_csr_start_offset_,
-                                             batch_csr_stop_offset_,
-                                             csr_indices_,
-                                             csr_data_,
-                                             csr_indices,
-                                             csr_data,
-                                             stream);
+    const auto nnz = batch_csr_stop_offset_ - batch_csr_start_offset_;
+    raft::copy(csr_indices, csr_indices_ + batch_csr_start_offset_, nnz, stream);
+    raft::copy(csr_data, csr_data_ + batch_csr_start_offset_, nnz, stream);
   }
 
   value_idx batch_rows() const { return batch_rows_; }
@@ -152,9 +154,7 @@ class sparse_knn_t {
 
   void run()
   {
-    using namespace raft::sparse;
-
-    int n_batches_query = raft::ceildiv((size_t)n_query_rows, batch_size_query);
+    int n_batches_query = raft::div_rounding_up_safe((size_t)n_query_rows, batch_size_query);
     csr_batcher_t<value_idx, value_t> query_batcher(
       batch_size_query, n_query_rows, queryIndptr, queryIndices, queryData);
 
@@ -194,7 +194,7 @@ class sparse_knn_t {
       value_t* dists_merge_buffer_ptr;
       value_idx* indices_merge_buffer_ptr;
 
-      int n_batches_idx = raft::ceildiv((size_t)n_idx_rows, batch_size_index);
+      int n_batches_idx = raft::div_rounding_up_safe((size_t)n_idx_rows, batch_size_index);
       csr_batcher_t<value_idx, value_t> idx_batcher(
         batch_size_index, n_idx_rows, idxIndptr, idxIndices, idxData);
 
@@ -257,10 +257,10 @@ class sparse_knn_t {
         // populate batch indices array
         value_idx batch_rows = query_batcher.batch_rows(), batch_cols = idx_batcher.batch_rows();
 
-        iota_fill(batch_indices.data(),
-                  batch_rows,
-                  batch_cols,
-                  raft::resource::get_cuda_stream(handle).get());
+        RAFT_CUDA_TRY(launch_iota_fill_block(batch_indices.data(),
+                                             batch_rows,
+                                             batch_cols,
+                                             raft::resource::get_cuda_stream(handle).get()));
 
         /**
          * Perform k-selection on batch & merge with other k-selections
@@ -396,24 +396,32 @@ class sparse_knn_t {
     /**
      * Compute distances
      */
-    cuvs::distance::detail::sparse::distances_config_t<value_idx, value_t> dist_config(handle);
-    dist_config.b_nrows = idx_batcher.batch_rows();
-    dist_config.b_ncols = n_idx_cols;
-    dist_config.b_nnz   = idx_batch_nnz;
+    auto query_structure =
+      raft::make_device_compressed_structure_view<value_idx, value_idx, value_idx>(
+        query_batch_indptr,
+        query_batch_indices,
+        static_cast<value_idx>(query_batcher.batch_rows()),
+        static_cast<value_idx>(n_query_cols),
+        static_cast<value_idx>(query_batch_nnz));
+    auto query_csr = raft::make_device_csr_matrix_view<const value_t>(
+      const_cast<const value_t*>(query_batch_data), query_structure);
 
-    dist_config.b_indptr  = idx_batch_indptr;
-    dist_config.b_indices = idx_batch_indices;
-    dist_config.b_data    = idx_batch_data;
+    auto idx_structure =
+      raft::make_device_compressed_structure_view<value_idx, value_idx, value_idx>(
+        idx_batch_indptr,
+        idx_batch_indices,
+        static_cast<value_idx>(idx_batcher.batch_rows()),
+        static_cast<value_idx>(n_idx_cols),
+        static_cast<value_idx>(idx_batch_nnz));
+    auto idx_csr = raft::make_device_csr_matrix_view<const value_t>(
+      const_cast<const value_t*>(idx_batch_data), idx_structure);
 
-    dist_config.a_nrows = query_batcher.batch_rows();
-    dist_config.a_ncols = n_query_cols;
-    dist_config.a_nnz   = query_batch_nnz;
+    auto dist_view = raft::make_device_matrix_view<value_t, value_idx, raft::row_major>(
+      batch_dists,
+      static_cast<value_idx>(query_batcher.batch_rows()),
+      static_cast<value_idx>(idx_batcher.batch_rows()));
 
-    dist_config.a_indptr  = query_batch_indptr;
-    dist_config.a_indices = query_batch_indices;
-    dist_config.a_data    = query_batch_data;
-
-    cuvs::distance::pairwiseDistance(batch_dists, dist_config, metric, metricArg);
+    cuvs::distance::pairwise_distance(handle, query_csr, idx_csr, dist_view, metric, metricArg);
   }
 
   const value_idx *idxIndptr, *idxIndices, *queryIndptr, *queryIndices;

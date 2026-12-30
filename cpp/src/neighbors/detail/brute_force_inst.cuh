@@ -5,7 +5,9 @@
 
 #include <cuvs/core/cuda_fp16.hpp>
 
-#include "./detail/knn_brute_force.cuh"
+#pragma once
+
+#include "./knn_brute_force.cuh"
 
 #include <cuvs/neighbors/brute_force.hpp>
 
@@ -116,12 +118,12 @@ index<T, DistT>::index(raft::resources const& res,
   // api, which isn't supported
   // Instead, transpose the input matrices if they are passed as col-major.
   // (note: we're doing the transpose here to avoid doing per query)
-  raft::linalg::transpose(res,
-                          const_cast<T*>(dataset_view.data_handle()),
-                          dataset_.data_handle(),
-                          dataset_view.extent(0),
-                          dataset_view.extent(1),
-                          raft::resource::get_cuda_stream(res).get());
+  detail::bf_transpose(res,
+                       dataset_view.data_handle(),
+                       dataset_.data_handle(),
+                       dataset_view.extent(0),
+                       dataset_view.extent(1),
+                       raft::resource::get_cuda_stream(res).get());
   dataset_view_ = raft::make_const_mdspan(dataset_.view());
 }
 
@@ -146,12 +148,12 @@ index<T, DistT>::index(raft::resources const& res,
   // api, which isn't supported
   // Instead, transpose the input matrices if they are passed as col-major.
   // (note: we're doing the transpose here to avoid doing per query)
-  raft::linalg::transpose(res,
-                          const_cast<T*>(dataset_view.data_handle()),
-                          dataset_.data_handle(),
-                          dataset_view.extent(0),
-                          dataset_view.extent(1),
-                          raft::resource::get_cuda_stream(res).get());
+  detail::bf_transpose(res,
+                       dataset_view.data_handle(),
+                       dataset_.data_handle(),
+                       dataset_view.extent(0),
+                       dataset_view.extent(1),
+                       raft::resource::get_cuda_stream(res).get());
   dataset_view_ = raft::make_const_mdspan(dataset_.view());
 }
 
@@ -256,14 +258,6 @@ void index<T, DistT>::update_dataset(
     detail::search<T, int64_t, DistT, raft::col_major>(                                         \
       res, idx, queries, neighbors, distances, sample_filter);                                  \
   }
-
-CUVS_INST_BFKNN(float, float);
-CUVS_INST_BFKNN(half, float);
-
-template class cuvs::neighbors::brute_force::index<float, float>;
-template class cuvs::neighbors::brute_force::index<half, float>;
-
-#undef CUVS_INST_BFKNN
 
 }  // namespace brute_force
 }  // namespace neighbors

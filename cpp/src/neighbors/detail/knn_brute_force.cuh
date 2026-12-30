@@ -10,22 +10,43 @@
 #include <cuvs/neighbors/knn_merge_parts.hpp>
 #include <cuvs/selection/select_k.hpp>
 
-#include "../../distance/detail/distance_ops/l2_exp.cuh"
+#include "./brute_force_fused_l2.cuh"
+#include "./brute_force_kernels.hpp"
+#include "./brute_force_sparse_select_k.cuh"
 #include "./faiss_distance_utils.h"
-#include "./fused_l2_knn.cuh"
 #include "./haversine_distance.cuh"
-#include "./knn_utils.cuh"
 
-#include <raft/core/bitmap.cuh>
-#include <raft/core/copy.cuh>
+#include "../../core/detail/shared_primitives.hpp"
+#include <cusparse_v2.h>
+#include <raft/core/bitmap.hpp>
+#include <raft/core/bitset.hpp>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_csr_matrix.hpp>
 #include <raft/core/host_mdspan.hpp>
+#include <raft/core/operators.hpp>
+#include <raft/core/resource/cublas_handle.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
+#include <raft/core/resource/cusparse_handle.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
+#include <raft/core/resource/dry_run_flag.hpp>
 #include <raft/core/resources.hpp>
+#include <raft/linalg/detail/cublas_wrappers.hpp>
 #include <raft/linalg/gemm.cuh>
+#include <raft/util/cudart_utils.hpp>
+#include <raft/util/integer_utils.hpp>
+
+#include <cuda_fp16.h>
+#include <rmm/cuda_device.hpp>
+#include <rmm/device_uvector.hpp>
+
+#ifdef __CUDACC__
+#include "../../distance/detail/distance_ops/l2_exp.cuh"
+#include "./knn_utils.cuh"
+#include <cuda/iterator>
+#include <raft/core/bitmap.cuh>
+#include <raft/core/copy.cuh>
+#include <raft/core/resource/thrust_policy.hpp>
 #include <raft/linalg/map.cuh>
 #include <raft/linalg/norm.cuh>
 #include <raft/linalg/transpose.cuh>
@@ -34,19 +55,12 @@
 #include <raft/sparse/convert/coo.cuh>
 #include <raft/sparse/convert/csr.cuh>
 #include <raft/sparse/linalg/masked_matmul.cuh>
-#include <raft/sparse/matrix/select_k.cuh>
 #include <raft/util/cuda_utils.cuh>
-#include <raft/util/cudart_utils.hpp>
-#include <raft/util/popc.cuh>
-
-#include <cuda/iterator>
-#include <cuda_fp16.h>
-#include <rmm/cuda_device.hpp>
-#include <rmm/device_uvector.hpp>
 #include <thrust/copy.h>
 #include <thrust/for_each.h>
 #include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -58,6 +72,64 @@
 #include <variant>
 
 namespace cuvs::neighbors::detail {
+
+template <typename T>
+inline void bf_masked_matmul_host(
+  raft::resources const& res,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+  raft::device_matrix_view<const T, int64_t, raft::row_major> dataset,
+  const uint32_t* mask_bits,
+  bool is_bitmap,
+  raft::device_csr_matrix_view<float, int64_t, int64_t, int64_t> csr)
+{
+  if constexpr (std::is_same_v<T, float>) {
+    bf_masked_matmul_f32(res, queries, dataset, mask_bits, is_bitmap, csr);
+  } else {
+    bf_masked_matmul_f16(res, queries, dataset, mask_bits, is_bitmap, csr);
+  }
+}
+
+template <typename T>
+inline void bf_transpose(raft::resources const& handle,
+                         const T* in,
+                         T* out,
+                         int64_t n_rows,
+                         int64_t n_cols,
+                         cudaStream_t stream)
+{
+  if (raft::resource::get_dry_run_flag(handle) || n_rows == 0 || n_cols == 0) { return; }
+  if constexpr (std::is_same_v<T, half>) {
+    RAFT_CUDA_TRY(bf_transpose_half(handle, in, out, n_rows, n_cols, stream));
+  } else if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+    const int out_n_rows    = static_cast<int>(n_cols);
+    const int out_n_cols    = static_cast<int>(n_rows);
+    cublasHandle_t cublas_h = raft::resource::get_cublas_handle(handle);
+    RAFT_CUBLAS_TRY(cublasSetStream(cublas_h, stream));
+    const T alpha = T{1};
+    const T beta  = T{0};
+    RAFT_CUBLAS_TRY(raft::linalg::detail::cublasgeam(cublas_h,
+                                                     CUBLAS_OP_T,
+                                                     CUBLAS_OP_N,
+                                                     out_n_rows,
+                                                     out_n_cols,
+                                                     &alpha,
+                                                     in,
+                                                     static_cast<int>(n_rows),
+                                                     &beta,
+                                                     out,
+                                                     out_n_rows,
+                                                     out,
+                                                     out_n_rows,
+                                                     stream));
+  } else {
+#ifdef __CUDACC__
+    raft::linalg::transpose(
+      handle, const_cast<T*>(in), out, static_cast<int>(n_rows), static_cast<int>(n_cols), stream);
+#else
+    RAFT_FAIL("bf_transpose unsupported type in host C++");
+#endif
+  }
+}
 
 /**
  * Calculates brute force knn, using a fixed memory budget
@@ -145,37 +217,34 @@ void tiled_brute_force_knn(const raft::resources& handle,
     if (!precomputed_search_norms) { search_norms.resize(m, stream); }
     if (!precomputed_index_norms) { index_norms.resize(n, stream); }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
-    if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-      if (!precomputed_search_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
-            search, m, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(search_norms.data(), m),
-          raft::sqrt_op{});
+    const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+    auto compute_norms   = [&](const ElementType* ptr, DistanceT* out, IndexType rows) {
+      if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<ElementType, DistanceT>) {
+        cuvs::core::detail::row_l2_norm(
+          handle, ptr, out, static_cast<int64_t>(rows), static_cast<int64_t>(d), take_sqrt);
+      } else {
+#ifdef __CUDACC__
+        if (take_sqrt) {
+          raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+            handle,
+            raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
+              ptr, rows, d),
+            raft::make_device_vector_view<DistanceT, IndexType>(out, rows),
+            raft::sqrt_op{});
+        } else {
+          raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+            handle,
+            raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
+              ptr, rows, d),
+            raft::make_device_vector_view<DistanceT, IndexType>(out, rows));
+        }
+#else
+        RAFT_FAIL("row_l2_norm fallback requires CUDA compilation");
+#endif
       }
-      if (!precomputed_index_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(index, n, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(index_norms.data(), n),
-          raft::sqrt_op{});
-      }
-    } else {
-      if (!precomputed_search_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(
-            search, m, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(search_norms.data(), m));
-      }
-      if (!precomputed_index_norms) {
-        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-          handle,
-          raft::make_device_matrix_view<const ElementType, IndexType, raft::row_major>(index, n, d),
-          raft::make_device_vector_view<DistanceT, IndexType>(index_norms.data(), n));
-      }
-    }
+    };
+    if (!precomputed_search_norms) { compute_norms(search, search_norms.data(), m); }
+    if (!precomputed_index_norms) { compute_norms(index, index_norms.data(), n); }
     pairwise_metric = cuvs::distance::DistanceType::InnerProduct;
   }
   // Precomputed norms that aren't 16-byte aligned, such as a slice of a larger vector, would make
@@ -189,7 +258,7 @@ void tiled_brute_force_knn(const raft::resources& handle,
 
   // if we're tiling over columns, we need additional buffers for temporary output
   // distances/indices
-  size_t num_col_tiles = raft::ceildiv(n, tile_cols);
+  size_t num_col_tiles = raft::div_rounding_up_safe(n, tile_cols);
   size_t temp_out_cols = k * num_col_tiles;
 
   // the final column tile could have less than 'k' items in it
@@ -248,6 +317,10 @@ void tiled_brute_force_knn(const raft::resources& handle,
           metric_arg);
       }
 
+      constexpr bool use_precompiled_epilogue = std::is_same_v<DistanceT, float> &&
+                                                std::is_same_v<IndexType, int64_t> &&
+                                                std::is_same_v<DistanceEpilogue, raft::identity_op>;
+
       if (!l2_scored && (metric == cuvs::distance::DistanceType::L2Expanded ||
                          metric == cuvs::distance::DistanceType::L2SqrtExpanded)) {
         auto row_norms = precomputed_search_norms ? precomputed_search_norms : search_norms.data();
@@ -255,34 +328,66 @@ void tiled_brute_force_knn(const raft::resources& handle,
         auto dist      = temp_distances.data();
         bool sqrt      = metric == cuvs::distance::DistanceType::L2SqrtExpanded;
 
-        raft::linalg::map_offset(
-          handle,
-          raft::make_device_vector_view(dist, current_query_size * current_centroid_size),
-          [=] __device__(IndexType idx) {
-            IndexType row = i + (idx / current_centroid_size);
-            IndexType col = j + (idx % current_centroid_size);
+        if constexpr (use_precompiled_epilogue) {
+          RAFT_CUDA_TRY(bf_l2_exp_tile_epilogue(dist,
+                                                row_norms,
+                                                col_norms,
+                                                static_cast<int64_t>(i),
+                                                static_cast<int64_t>(j),
+                                                static_cast<int64_t>(current_query_size),
+                                                static_cast<int64_t>(current_centroid_size),
+                                                sqrt,
+                                                stream.get()));
+        } else {
+#ifdef __CUDACC__
+          raft::linalg::map_offset(
+            handle,
+            raft::make_device_vector_view(dist, current_query_size * current_centroid_size),
+            [=] __device__(IndexType idx) {
+              IndexType row = i + (idx / current_centroid_size);
+              IndexType col = j + (idx % current_centroid_size);
 
-            cuvs::distance::detail::ops::l2_exp_cutlass_op<DistanceT, DistanceT> l2_op(sqrt);
-            auto val = l2_op(row_norms[row], col_norms[col], dist[idx]);
-            return distance_epilogue(val, row, col);
-          });
+              cuvs::distance::detail::ops::l2_exp_cutlass_op<DistanceT, DistanceT> l2_op(sqrt);
+              auto val = l2_op(row_norms[row], col_norms[col], dist[idx]);
+              return distance_epilogue(val, row, col);
+            });
+#else
+          RAFT_FAIL("Custom distance epilogue requires CUDA compilation");
+#endif
+        }
       } else if (metric == cuvs::distance::DistanceType::CosineExpanded) {
         auto row_norms = precomputed_search_norms ? precomputed_search_norms : search_norms.data();
         auto col_norms = precomputed_index_norms ? precomputed_index_norms : index_norms.data();
         auto dist      = temp_distances.data();
 
-        raft::linalg::map_offset(
-          handle,
-          raft::make_device_vector_view(dist, current_query_size * current_centroid_size),
-          [=] __device__(IndexType idx) {
-            IndexType row = i + (idx / current_centroid_size);
-            IndexType col = j + (idx % current_centroid_size);
-            auto val      = DistanceT(1.0) - dist[idx] / DistanceT(row_norms[row] * col_norms[col]);
-            return distance_epilogue(val, row, col);
-          });
+        if constexpr (use_precompiled_epilogue) {
+          RAFT_CUDA_TRY(bf_cosine_tile_epilogue(dist,
+                                                row_norms,
+                                                col_norms,
+                                                static_cast<int64_t>(i),
+                                                static_cast<int64_t>(j),
+                                                static_cast<int64_t>(current_query_size),
+                                                static_cast<int64_t>(current_centroid_size),
+                                                stream.get()));
+        } else {
+#ifdef __CUDACC__
+          raft::linalg::map_offset(
+            handle,
+            raft::make_device_vector_view(dist, current_query_size * current_centroid_size),
+            [=] __device__(IndexType idx) {
+              IndexType row = i + (idx / current_centroid_size);
+              IndexType col = j + (idx % current_centroid_size);
+              auto val = DistanceT(1.0) - dist[idx] / DistanceT(row_norms[row] * col_norms[col]);
+              return distance_epilogue(val, row, col);
+            });
+#else
+          RAFT_FAIL("Custom distance epilogue requires CUDA compilation");
+#endif
+        }
       } else {
         // if we're not l2 distance, and we have a distance epilogue - run it now
         if constexpr (!std::is_same_v<DistanceEpilogue, raft::identity_op>) {
+#ifdef __CUDACC__
           auto distances_ptr = temp_distances.data();
           raft::linalg::map_offset(
             handle,
@@ -293,30 +398,49 @@ void tiled_brute_force_knn(const raft::resources& handle,
               IndexType col = j + (idx % current_centroid_size);
               return distance_epilogue(distances_ptr[idx], row, col);
             });
+#else
+          RAFT_FAIL("Custom distance epilogue requires CUDA compilation");
+#endif
         }
       }
 
-      auto distances_ptr        = temp_distances.data();
-      auto count                = cuda::make_counting_iterator<IndexType>(0);
       DistanceT masked_distance = select_min ? std::numeric_limits<DistanceT>::infinity()
                                              : std::numeric_limits<DistanceT>::lowest();
 
       if (filter_bits != nullptr) {
         size_t n_cols = filter_type == cuvs::neighbors::filtering::FilterType::Bitmap ? n : 0;
-        thrust::for_each(raft::resource::get_thrust_policy(handle),
-                         count,
-                         count + current_query_size * current_centroid_size,
-                         [=] __device__(IndexType idx) {
-                           IndexType row      = i + (idx / current_centroid_size);
-                           IndexType col      = j + (idx % current_centroid_size);
-                           IndexType g_idx    = row * n_cols + col;
-                           IndexType item_idx = (g_idx) >> 5;
-                           uint32_t bit_idx   = (g_idx) & 31;
-                           uint32_t filter    = filter_bits[item_idx];
-                           if ((filter & (uint32_t(1) << bit_idx)) == 0) {
-                             distances_ptr[idx] = masked_distance;
-                           }
-                         });
+        if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IndexType, int64_t>) {
+          RAFT_CUDA_TRY(bf_apply_filter_mask(temp_distances.data(),
+                                             filter_bits,
+                                             static_cast<int64_t>(i),
+                                             static_cast<int64_t>(j),
+                                             static_cast<int64_t>(current_query_size),
+                                             static_cast<int64_t>(current_centroid_size),
+                                             static_cast<int64_t>(n_cols),
+                                             masked_distance,
+                                             stream.get()));
+        } else {
+#ifdef __CUDACC__
+          auto distances_ptr = temp_distances.data();
+          auto count         = cuda::make_counting_iterator<IndexType>(0);
+          thrust::for_each(raft::resource::get_thrust_policy(handle),
+                           count,
+                           count + current_query_size * current_centroid_size,
+                           [=] __device__(IndexType idx) {
+                             IndexType row      = i + (idx / current_centroid_size);
+                             IndexType col      = j + (idx % current_centroid_size);
+                             IndexType g_idx    = row * n_cols + col;
+                             IndexType item_idx = (g_idx) >> 5;
+                             uint32_t bit_idx   = (g_idx) & 31;
+                             uint32_t filter    = filter_bits[item_idx];
+                             if ((filter & (uint32_t(1) << bit_idx)) == 0) {
+                               distances_ptr[idx] = masked_distance;
+                             }
+                           });
+#else
+          RAFT_FAIL("Filter mask fallback requires CUDA compilation");
+#endif
+        }
       }
 
       std::optional<raft::device_matrix_view<const IndexType, int64_t, raft::row_major>>
@@ -341,14 +465,13 @@ void tiled_brute_force_knn(const raft::resources& handle,
             precomputed_search_norms ? precomputed_search_norms : search_norms.data();
           auto kept = distances + i * k;
           bool sqrt = metric == cuvs::distance::DistanceType::L2SqrtExpanded;
-          raft::linalg::map_offset(
-            handle,
-            raft::make_device_vector_view(kept, current_query_size * current_k),
-            [=] __device__(IndexType idx) {
-              DistanceT val = row_norms[i + idx / current_k] + kept[idx];
-              val           = val < DistanceT{0} ? DistanceT{0} : val;
-              return sqrt ? raft::sqrt(val) : val;
-            });
+          RAFT_CUDA_TRY(bf_l2_scored_finalize(kept,
+                                              row_norms,
+                                              static_cast<int64_t>(i),
+                                              static_cast<int64_t>(current_query_size),
+                                              static_cast<int64_t>(current_k),
+                                              sqrt,
+                                              stream.get()));
         }
       }
 
@@ -361,22 +484,39 @@ void tiled_brute_force_knn(const raft::resources& handle,
       // concatenation.
       // Fix both of these problems in a single pass here
       if (tile_cols != n) {
-        const DistanceT* in_distances = distances + i * k;
-        const IndexType* in_indices   = indices + i * k;
-        DistanceT* out_distances      = temp_out_distances.data();
-        IndexType* out_indices        = temp_out_indices.data();
+        if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IndexType, int64_t>) {
+          RAFT_CUDA_TRY(bf_scatter_tile_topk(distances + i * k,
+                                             indices + i * k,
+                                             temp_out_distances.data(),
+                                             temp_out_indices.data(),
+                                             static_cast<int64_t>(current_query_size),
+                                             static_cast<int64_t>(current_k),
+                                             static_cast<int64_t>(temp_out_cols),
+                                             static_cast<int64_t>(j * k / tile_cols),
+                                             static_cast<int64_t>(j),
+                                             stream.get()));
+        } else {
+#ifdef __CUDACC__
+          const DistanceT* in_distances = distances + i * k;
+          const IndexType* in_indices   = indices + i * k;
+          DistanceT* out_distances      = temp_out_distances.data();
+          IndexType* out_indices        = temp_out_indices.data();
 
-        auto count = cuda::make_counting_iterator<IndexType>(0);
-        thrust::for_each(raft::resource::get_thrust_policy(handle),
-                         count,
-                         count + current_query_size * current_k,
-                         [=] __device__(IndexType i) {
-                           IndexType row = i / current_k, col = i % current_k;
-                           IndexType out_index = row * temp_out_cols + j * k / tile_cols + col;
+          auto count = cuda::make_counting_iterator<IndexType>(0);
+          thrust::for_each(raft::resource::get_thrust_policy(handle),
+                           count,
+                           count + current_query_size * current_k,
+                           [=] __device__(IndexType i) {
+                             IndexType row = i / current_k, col = i % current_k;
+                             IndexType out_index = row * temp_out_cols + j * k / tile_cols + col;
 
-                           out_distances[out_index] = in_distances[i];
-                           out_indices[out_index]   = in_indices[i] + j;
-                         });
+                             out_distances[out_index] = in_distances[i];
+                             out_indices[out_index]   = in_indices[i] + j;
+                           });
+#else
+          RAFT_FAIL("Tile scatter fallback requires CUDA compilation");
+#endif
+        }
       }
     }
 
@@ -389,20 +529,36 @@ void tiled_brute_force_knn(const raft::resources& handle,
       DistanceT missing_distance    = select_min ? std::numeric_limits<DistanceT>::max()
                                                  : std::numeric_limits<DistanceT>::lowest();
 
-      raft::linalg::map_offset(
-        handle,
-        raft::make_device_vector_view(distances + i * k, current_query_size * k),
-        [=] __device__(size_t idx) {
-          size_t row = idx / k, col = idx % k;
-          return col < n ? in_distances[row * n + col] : missing_distance;
-        });
-      raft::linalg::map_offset(
-        handle,
-        raft::make_device_vector_view(indices + i * k, current_query_size * k),
-        [=] __device__(size_t idx) {
-          size_t row = idx / k, col = idx % k;
-          return col < n ? in_indices[row * n + col] : static_cast<IndexType>(-1);
-        });
+      if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IndexType, int64_t>) {
+        RAFT_CUDA_TRY(bf_fill_missing_neighbors(in_distances,
+                                                in_indices,
+                                                distances + i * k,
+                                                indices + i * k,
+                                                static_cast<int64_t>(current_query_size),
+                                                static_cast<int64_t>(n),
+                                                static_cast<int64_t>(k),
+                                                missing_distance,
+                                                stream.get()));
+      } else {
+#ifdef __CUDACC__
+        raft::linalg::map_offset(
+          handle,
+          raft::make_device_vector_view(distances + i * k, current_query_size * k),
+          [=] __device__(size_t idx) {
+            size_t row = idx / k, col = idx % k;
+            return col < n ? in_distances[row * n + col] : missing_distance;
+          });
+        raft::linalg::map_offset(
+          handle,
+          raft::make_device_vector_view(indices + i * k, current_query_size * k),
+          [=] __device__(size_t idx) {
+            size_t row = idx / k, col = idx % k;
+            return col < n ? in_indices[row * n + col] : static_cast<IndexType>(-1);
+          });
+#else
+        RAFT_FAIL("Missing neighbor fill fallback requires CUDA compilation");
+#endif
+      }
     } else if (tile_cols != n) {
       // select the actual top-k items here from the temporary output
       cuvs::selection::select_k(
@@ -519,7 +675,7 @@ void brute_force_knn_impl(
   rmm::device_uvector<value_t> search_row_major(0, userStream);
   if (!rowMajorQuery) {
     search_row_major.resize(n * D, userStream);
-    raft::linalg::transpose(handle, search, search_row_major.data(), n, D, userStream.get());
+    bf_transpose(handle, search, search_row_major.data(), n, D, userStream.get());
     search = search_row_major.data();
   }
 
@@ -551,20 +707,25 @@ void brute_force_knn_impl(
          (!std::is_same_v<value_t, half> &&
           (metric == cuvs::distance::DistanceType::L2Expanded ||
            metric == cuvs::distance::DistanceType::L2SqrtExpanded)))) {
-      fusedL2Knn(D,
-                 out_i_ptr,
-                 out_d_ptr,
-                 input[i],
-                 search_items,
-                 sizes[i],
-                 n,
-                 k,
-                 rowMajorIndex,
-                 rowMajorQuery,
-                 stream.get(),
-                 metric,
-                 input_norms ? (*input_norms)[i] : nullptr,
-                 search_norms);
+      if constexpr ((std::is_same_v<value_t, float> || std::is_same_v<value_t, half>) &&
+                    std::is_same_v<IdxType, int64_t> && std::is_same_v<DistType, float>) {
+        launch_fused_l2_knn(D,
+                            out_i_ptr,
+                            out_d_ptr,
+                            input[i],
+                            search_items,
+                            sizes[i],
+                            n,
+                            k,
+                            rowMajorIndex,
+                            rowMajorQuery,
+                            stream.get(),
+                            metric,
+                            input_norms ? (*input_norms)[i] : nullptr,
+                            search_norms);
+      } else {
+        RAFT_FAIL("fusedL2Knn is only instantiated for float/half with int64_t indices");
+      }
 
       // Perform necessary post-processing
       if (metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
@@ -572,14 +733,23 @@ void brute_force_knn_impl(
           metric == cuvs::distance::DistanceType::LpUnexpanded) {
         DistType p = 0.5;  // standard l2
         if (metric == cuvs::distance::DistanceType::LpUnexpanded) p = 1.0 / metricArg;
-        raft::resources stream_handle(handle);
-        raft::resource::set_cuda_stream(stream_handle, stream);
-        raft::linalg::map(
-          stream_handle,
-          raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
-          [p] __device__(DistType input) { return powf(fabsf(input), p); },
-          raft::make_const_mdspan(
-            raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+        if constexpr (std::is_same_v<DistType, float>) {
+          RAFT_CUDA_TRY(bf_pow_abs_inplace(
+            res_D, static_cast<int64_t>(n) * static_cast<int64_t>(k), p, stream.get()));
+        } else {
+#ifdef __CUDACC__
+          raft::resources stream_handle(handle);
+          raft::resource::set_cuda_stream(stream_handle, stream);
+          raft::linalg::map(
+            stream_handle,
+            raft::make_device_vector_view<DistType, int64_t>(res_D, n * k),
+            [p] __device__(DistType input) { return powf(fabsf(input), p); },
+            raft::make_const_mdspan(
+              raft::make_device_vector_view<const DistType, int64_t>(res_D, n * k)));
+#else
+          RAFT_FAIL("Non-float post-processing requires CUDA compilation");
+#endif
+        }
       }
     } else {
       switch (metric) {
@@ -599,7 +769,7 @@ void brute_force_knn_impl(
           if (!rowMajorIndex) {
             index = index_row_major.data() + total_rows_processed * D;
             total_rows_processed += sizes[i];
-            raft::linalg::transpose(handle, input[i], index, sizes[i], D, stream.get());
+            bf_transpose(handle, input[i], index, sizes[i], D, stream.get());
           }
 
           tiled_brute_force_knn<value_t, IdxType>(stream_pool_handle,
@@ -763,7 +933,7 @@ void brute_force_search_gathered(
   raft::device_matrix_view<DistanceT, IdxT, raft::row_major> distances,
   std::optional<raft::device_vector_view<const DistanceT, IdxT>> query_norms = std::nullopt)
 {
-  auto policy    = raft::resource::get_thrust_policy(res);
+  auto stream    = raft::resource::get_cuda_stream(res);
   IdxT n_queries = queries.extent(0);
   IdxT n_dataset = idx.dataset().extent(0);
   IdxT dim       = idx.dataset().extent(1);
@@ -771,29 +941,65 @@ void brute_force_search_gathered(
 
   // 1. enumerate the rows the filter keeps
   auto passing = raft::make_device_vector<IdxT, IdxT>(res, n_pass);
-  thrust::copy_if(policy,
-                  thrust::make_counting_iterator<IdxT>(0),
-                  thrust::make_counting_iterator<IdxT>(n_dataset),
-                  passing.data_handle(),
-                  [filter_view] __device__(IdxT i) { return filter_view.test(i); });
+  if constexpr (std::is_same_v<BitsT, uint32_t> && std::is_same_v<IdxT, int64_t>) {
+    cuvs::core::detail::bitset_extract_indices(res, filter_view, n_dataset, passing.data_handle());
+  } else {
+#ifdef __CUDACC__
+    auto policy = raft::resource::get_thrust_policy(res);
+    thrust::copy_if(policy,
+                    thrust::make_counting_iterator<IdxT>(0),
+                    thrust::make_counting_iterator<IdxT>(n_dataset),
+                    passing.data_handle(),
+                    [filter_view] __device__(IdxT i) { return filter_view.test(i); });
+#else
+    RAFT_FAIL("Non-u32/i64 bitset extract requires CUDA compilation");
+#endif
+  }
 
   // 2. compact those rows, and their norms, into a dense dataset
   auto gathered = raft::make_device_matrix<T, IdxT, raft::row_major>(res, n_pass, dim);
-  raft::matrix::gather(
-    res,
-    raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
-      idx.dataset().data_handle(), n_dataset, dim),
-    raft::make_device_vector_view<const IdxT, IdxT>(passing.data_handle(), n_pass),
-    gathered.view());
+  if constexpr (std::is_same_v<IdxT, int64_t> &&
+                cuvs::core::detail::is_precompiled_row_copy_type_v<T>) {
+    cuvs::core::detail::gather_rows_device(
+      res,
+      raft::make_device_matrix_view<const T, int64_t, raft::row_major>(
+        idx.dataset().data_handle(), n_dataset, dim),
+      raft::make_device_vector_view<const int64_t, int64_t>(passing.data_handle(), n_pass),
+      gathered.view());
+  } else {
+#ifdef __CUDACC__
+    raft::matrix::gather(
+      res,
+      raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
+        idx.dataset().data_handle(), n_dataset, dim),
+      raft::make_device_vector_view<const IdxT, IdxT>(passing.data_handle(), n_pass),
+      gathered.view());
+#else
+    RAFT_FAIL("Generic gather requires CUDA compilation");
+#endif
+  }
 
   auto gathered_norms =
     raft::make_device_vector<DistanceT, IdxT>(res, idx.has_norms() ? n_pass : 0);
   if (idx.has_norms()) {
-    thrust::gather(policy,
-                   passing.data_handle(),
-                   passing.data_handle() + n_pass,
-                   idx.norms().data_handle(),
-                   gathered_norms.data_handle());
+    if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IdxT, int64_t>) {
+      RAFT_CUDA_TRY(bf_gather_f32(idx.norms().data_handle(),
+                                  passing.data_handle(),
+                                  gathered_norms.data_handle(),
+                                  n_pass,
+                                  stream.get()));
+    } else {
+#ifdef __CUDACC__
+      auto policy = raft::resource::get_thrust_policy(res);
+      thrust::gather(policy,
+                     passing.data_handle(),
+                     passing.data_handle() + n_pass,
+                     idx.norms().data_handle(),
+                     gathered_norms.data_handle());
+#else
+      RAFT_FAIL("Generic norm gather requires CUDA compilation");
+#endif
+    }
   }
 
   // 3. ordinary unfiltered search over the compacted dataset
@@ -822,11 +1028,24 @@ void brute_force_search_gathered(
     query_norms ? query_norms->data_handle() : nullptr);
 
   // 4. translate compacted row numbers back into the original dataset's numbering
-  thrust::gather(policy,
-                 compact_neighbors.data_handle(),
-                 compact_neighbors.data_handle() + compact_neighbors.size(),
-                 passing.data_handle(),
-                 neighbors.data_handle());
+  if constexpr (std::is_same_v<IdxT, int64_t>) {
+    RAFT_CUDA_TRY(bf_gather_i64(passing.data_handle(),
+                                compact_neighbors.data_handle(),
+                                neighbors.data_handle(),
+                                static_cast<int64_t>(compact_neighbors.size()),
+                                stream.get()));
+  } else {
+#ifdef __CUDACC__
+    auto policy = raft::resource::get_thrust_policy(res);
+    thrust::gather(policy,
+                   compact_neighbors.data_handle(),
+                   compact_neighbors.data_handle() + compact_neighbors.size(),
+                   passing.data_handle(),
+                   neighbors.data_handle());
+#else
+    RAFT_FAIL("Generic neighbor gather requires CUDA compilation");
+#endif
+  }
 }
 
 template <typename T, typename IdxT, typename BitsT, typename DistanceT = float>
@@ -863,40 +1082,48 @@ void brute_force_search_filtered(
 
   auto stream = raft::resource::get_cuda_stream(res);
 
-  std::optional<std::variant<const cuvs::core::bitmap_view<BitsT, IdxT>,
-                             const cuvs::core::bitset_view<BitsT, IdxT>>>
-    filter_view;
+  using filter_variant_t = std::variant<const cuvs::core::bitmap_view<BitsT, IdxT>,
+                                        const cuvs::core::bitset_view<BitsT, IdxT>>;
 
   IdxT nnz_h = 0;
   // A bitset passes the same rows for every query, so it has a row count; a bitmap passes a
   // different set per query and has none.
   std::optional<IdxT> n_pass;
 
-  const BitsT* filter_data = nullptr;
-
-  if (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap) {
-    auto actual_filter =
-      dynamic_cast<const cuvs::neighbors::filtering::bitmap_filter<BitsT, int64_t>*>(filter);
-    filter_view.emplace(actual_filter->view());
-    nnz_h = actual_filter->view().count(res);
-  } else if (filter_type == cuvs::neighbors::filtering::FilterType::Bitset) {
-    auto actual_filter =
-      dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<BitsT, int64_t>*>(filter);
-    filter_view.emplace(actual_filter->view());
-    n_pass = actual_filter->view().count(res);
-    nnz_h  = n_queries * (*n_pass);
-  } else {
+  const filter_variant_t filter_view = [&]() -> filter_variant_t {
+    if (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap) {
+      auto actual_filter =
+        dynamic_cast<const cuvs::neighbors::filtering::bitmap_filter<BitsT, int64_t>*>(filter);
+      if constexpr (std::is_same_v<BitsT, uint32_t>) {
+        nnz_h = static_cast<IdxT>(cuvs::core::detail::bitset_count(res, actual_filter->view()));
+      } else {
+        nnz_h = actual_filter->view().count(res);
+      }
+      return actual_filter->view();
+    }
+    if (filter_type == cuvs::neighbors::filtering::FilterType::Bitset) {
+      auto actual_filter =
+        dynamic_cast<const cuvs::neighbors::filtering::bitset_filter<BitsT, int64_t>*>(filter);
+      if constexpr (std::is_same_v<BitsT, uint32_t>) {
+        n_pass = static_cast<IdxT>(cuvs::core::detail::bitset_count(res, actual_filter->view()));
+      } else {
+        n_pass = actual_filter->view().count(res);
+      }
+      nnz_h = n_queries * (*n_pass);
+      return actual_filter->view();
+    }
     RAFT_FAIL("Unsupported sample filter type");
-  }
+  }();
 
-  std::visit([&](const auto& actual_view) { filter_data = actual_view.data(); }, *filter_view);
+  const BitsT* filter_data = nullptr;
+  std::visit([&](const auto& actual_view) { filter_data = actual_view.data(); }, filter_view);
 
   const double selectivity =
     static_cast<double>(nnz_h) / (static_cast<double>(n_queries) * static_cast<double>(n_dataset));
   const auto path = select_filtered_search_path(n_dataset, dim, selectivity, k, n_pass);
 
   if (path == filtered_search_path::gather) {
-    auto bitset_view = std::get<const cuvs::core::bitset_view<BitsT, IdxT>>(*filter_view);
+    auto bitset_view = std::get<const cuvs::core::bitset_view<BitsT, IdxT>>(filter_view);
     brute_force_search_gathered<T, IdxT, BitsT, DistanceT>(
       res, idx, queries, bitset_view, *n_pass, neighbors, distances, query_norms);
   } else if (path == filtered_search_path::dense) {
@@ -940,61 +1167,113 @@ void brute_force_search_filtered(
     auto csr_view = raft::make_device_csr_matrix_view<DistanceT, IdxT, IdxT, IdxT>(
       csr.get_elements().data(), compressed_csr_view);
 
-    std::visit(
-      [&](const auto& actual_view) {
-        raft::sparse::linalg::masked_matmul(res, queries, dataset_view, actual_view, csr_view);
-      },
-      *filter_view);
+    if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, half>) &&
+                  std::is_same_v<DistanceT, float> && std::is_same_v<IdxT, int64_t> &&
+                  std::is_same_v<BitsT, uint32_t>) {
+      const bool is_bitmap = (filter_type == cuvs::neighbors::filtering::FilterType::Bitmap);
+      const uint32_t* mask_bits =
+        is_bitmap ? std::get<const cuvs::core::bitmap_view<uint32_t, int64_t>>(filter_view).data()
+                  : std::get<const cuvs::core::bitset_view<uint32_t, int64_t>>(filter_view).data();
+      bf_masked_matmul_host<T>(res, queries, dataset_view, mask_bits, is_bitmap, csr_view);
+    } else {
+#ifdef __CUDACC__
+      std::visit(
+        [&](const auto& actual_view) {
+          raft::sparse::linalg::masked_matmul(res, queries, dataset_view, actual_view, csr_view);
+        },
+        filter_view);
+#else
+      RAFT_FAIL("Generic masked_matmul requires CUDA compilation");
+#endif
+    }
 
     // post process
     std::optional<raft::device_vector<DistanceT, IdxT>> query_norms_;
     if (metric == cuvs::distance::DistanceType::L2Expanded ||
         metric == cuvs::distance::DistanceType::L2SqrtExpanded ||
         metric == cuvs::distance::DistanceType::CosineExpanded) {
-      if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-        if (!query_norms) {
-          query_norms_ = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
-          raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-            res,
-            raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
-              queries.data_handle(), n_queries, dim),
-            query_norms_->view(),
-            raft::sqrt_op{});
-        }
-      } else {
-        if (!query_norms) {
-          query_norms_ = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
-          raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-            res,
-            raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
-              queries.data_handle(), n_queries, dim),
-            query_norms_->view());
+      if (!query_norms) {
+        query_norms_         = raft::make_device_vector<DistanceT, IdxT>(res, n_queries);
+        const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+        if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, DistanceT>) {
+          cuvs::core::detail::row_l2_norm(res,
+                                          queries.data_handle(),
+                                          query_norms_->data_handle(),
+                                          static_cast<int64_t>(n_queries),
+                                          static_cast<int64_t>(dim),
+                                          take_sqrt);
+        } else {
+#ifdef __CUDACC__
+          if (take_sqrt) {
+            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+              res,
+              raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
+                queries.data_handle(), n_queries, dim),
+              query_norms_->view(),
+              raft::sqrt_op{});
+          } else {
+            raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+              res,
+              raft::make_device_matrix_view<const T, IdxT, raft::row_major>(
+                queries.data_handle(), n_queries, dim),
+              query_norms_->view());
+          }
+#else
+          RAFT_FAIL("row_l2_norm fallback requires CUDA compilation");
+#endif
         }
       }
       rmm::device_uvector<IdxT> rows(compressed_csr_view.get_nnz(), stream);
-      raft::sparse::convert::csr_to_coo(compressed_csr_view.get_indptr().data(),
+      if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IdxT, int64_t>) {
+        RAFT_CUDA_TRY(bf_csr_to_coo_i64(compressed_csr_view.get_indptr().data(),
                                         compressed_csr_view.get_n_rows(),
                                         rows.data(),
                                         compressed_csr_view.get_nnz(),
-                                        stream.get());
-      cuvs::neighbors::detail::epilogue_on_csr(
-        res,
-        csr.get_elements().data(),
-        compressed_csr_view.get_nnz(),
-        rows.data(),
-        compressed_csr_view.get_indices().data(),
-        query_norms ? query_norms->data_handle() : query_norms_->data_handle(),
-        idx.norms().data_handle(),
-        metric);
+                                        stream.get()));
+        const int epilogue_mode = (metric == cuvs::distance::DistanceType::L2Expanded)       ? 0
+                                  : (metric == cuvs::distance::DistanceType::L2SqrtExpanded) ? 1
+                                  : (metric == cuvs::distance::DistanceType::CosineExpanded) ? 2
+                                                                                             : -1;
+        RAFT_CUDA_TRY(
+          bf_epilogue_on_csr(csr.get_elements().data(),
+                             compressed_csr_view.get_nnz(),
+                             rows.data(),
+                             compressed_csr_view.get_indices().data(),
+                             query_norms ? query_norms->data_handle() : query_norms_->data_handle(),
+                             idx.norms().data_handle(),
+                             epilogue_mode,
+                             stream.get()));
+      } else {
+#ifdef __CUDACC__
+        raft::sparse::convert::csr_to_coo(compressed_csr_view.get_indptr().data(),
+                                          compressed_csr_view.get_n_rows(),
+                                          rows.data(),
+                                          compressed_csr_view.get_nnz(),
+                                          stream.get());
+        cuvs::neighbors::detail::epilogue_on_csr(
+          res,
+          csr.get_elements().data(),
+          compressed_csr_view.get_nnz(),
+          rows.data(),
+          compressed_csr_view.get_indices().data(),
+          query_norms ? query_norms->data_handle() : query_norms_->data_handle(),
+          idx.norms().data_handle(),
+          metric);
+#else
+        RAFT_FAIL("Generic csr epilogue requires CUDA compilation");
+#endif
+      }
     }
 
     // select k
     auto const_csr_view = raft::make_device_csr_matrix_view<const DistanceT, IdxT, IdxT, IdxT>(
       csr.get_elements().data(), compressed_csr_view);
-    std::optional<raft::device_vector_view<const IdxT, IdxT>> no_opt = std::nullopt;
     bool select_min = cuvs::distance::is_min_close(metric);
-    raft::sparse::matrix::select_k(
-      res, const_csr_view, no_opt, distances, neighbors, select_min, true);
+    if constexpr (std::is_same_v<DistanceT, float> && std::is_same_v<IdxT, int64_t>) {
+      brute_force_sparse_select_k(res, const_csr_view, distances, neighbors, select_min, true);
+    } else {
+      RAFT_FAIL("brute_force_sparse_select_k is only instantiated for float distances and int64_t");
+    }
   }
 
   return;
@@ -1009,7 +1288,7 @@ void search(raft::resources const& res,
             const cuvs::neighbors::filtering::base_filter& sample_filter_ref)
 {
   try {
-    auto& sample_filter =
+    [[maybe_unused]] auto& sample_filter =
       dynamic_cast<const cuvs::neighbors::filtering::none_sample_filter&>(sample_filter_ref);
     return brute_force_search<T, int64_t, DistT>(res, idx, queries, neighbors, distances);
   } catch (const std::bad_cast&) {
@@ -1068,12 +1347,26 @@ std::optional<raft::device_vector<DistT, int64_t>> compute_dataset_norms(
     // Updating to an empty dataset must also discard the old norms without launching a reduction.
     if (dataset.extent(0) == 0) { return norms; }
     // cosine needs the l2norm, where as l2 distances needs the squared norm
-    if (metric == cuvs::distance::DistanceType::CosineExpanded) {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        res, dataset_view, norms->view(), raft::sqrt_op{});
+    const bool take_sqrt = (metric == cuvs::distance::DistanceType::CosineExpanded);
+    if constexpr (cuvs::core::detail::is_precompiled_row_l2_norm_v<T, DistT>) {
+      cuvs::core::detail::row_l2_norm(res,
+                                      dataset_view.data_handle(),
+                                      norms->data_handle(),
+                                      dataset_view.extent(0),
+                                      dataset_view.extent(1),
+                                      take_sqrt);
     } else {
-      raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
-        res, dataset_view, norms->view());
+#ifdef __CUDACC__
+      if (take_sqrt) {
+        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+          res, dataset_view, norms->view(), raft::sqrt_op{});
+      } else {
+        raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+          res, dataset_view, norms->view());
+      }
+#else
+      RAFT_FAIL("row_l2_norm fallback requires CUDA compilation");
+#endif
     }
   }
 

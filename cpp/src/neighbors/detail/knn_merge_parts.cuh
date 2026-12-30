@@ -1,45 +1,45 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "faiss_select/Select.cuh"
-#include <raft/core/error.hpp>
-#include <raft/util/cuda_dev_essentials.cuh>
-#include <raft/util/cuda_utils.cuh>
-#include <raft/util/cudart_utils.hpp>
-#include <raft/util/pow2_utils.cuh>
+#include "knn_merge_parts.hpp"
 
+#include <cuda_runtime.h>
+
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace cuvs::neighbors::detail {
+
+void knn_merge_parts_check_cuda(cudaError_t err);
+[[noreturn]] void knn_merge_parts_unsupported_k(int k);
 
 template <typename value_idx = std::int64_t,
           typename value_t   = float,
           int warp_q,
           int thread_q,
           int tpb>
-RAFT_KERNEL knn_merge_parts_kernel(const value_t* inK,
-                                   const value_idx* inV,
-                                   value_t* outK,
-                                   value_idx* outV,
-                                   size_t n_samples,
-                                   int n_parts,
-                                   value_t initK,
-                                   value_idx initV,
-                                   int k,
-                                   value_idx* translations)
+__global__ void knn_merge_parts_kernel(const value_t* inK,
+                                       const value_idx* inV,
+                                       value_t* outK,
+                                       value_idx* outV,
+                                       size_t n_samples,
+                                       int n_parts,
+                                       value_t initK,
+                                       value_idx initV,
+                                       int k,
+                                       value_idx* translations)
 {
-  constexpr int kNumWarps = tpb / raft::WarpSize;
+  constexpr int kNumWarps = tpb / 32;
 
   __shared__ value_t smemK[kNumWarps * warp_q];
   __shared__ value_idx smemV[kNumWarps * warp_q];
 
-  /**
-   * Uses shared memory
-   */
   cuvs::neighbors::detail::faiss_select::BlockSelect<
     value_t,
     value_idx,
@@ -50,44 +50,22 @@ RAFT_KERNEL knn_merge_parts_kernel(const value_t* inK,
     tpb>
     heap(initK, initV, smemK, smemV, k);
 
-  // Grid is exactly sized to rows available
-  int row     = blockIdx.x;
-  int total_k = k * n_parts;
+  int row      = blockIdx.x;
+  int total_k  = k * n_parts;
+  int limit_up = ((total_k + tpb - 1) / tpb) * tpb;
 
-  int i = threadIdx.x;
-
-  // Get starting pointers for cols in current thread
-  int part       = i / k;
-  size_t row_idx = (row * k) + (part * n_samples * k);
-
-  int col = i % k;
-
-  const value_t* inKStart   = inK + (row_idx + col);
-  const value_idx* inVStart = inV + (row_idx + col);
-
-  int limit             = raft::Pow2<raft::WarpSize>::roundDown(total_k);
-  value_idx translation = 0;
-
-  for (; i < limit; i += tpb) {
-    translation = translations[part];
-    heap.add(*inKStart, (*inVStart) + translation);
-
-    part    = (i + tpb) / k;
-    row_idx = (row * k) + (part * n_samples * k);
-
-    col = (i + tpb) % k;
-
-    inKStart = inK + (row_idx + col);
-    inVStart = inV + (row_idx + col);
+  for (int base = 0; base < limit_up; base += tpb) {
+    int i = base + threadIdx.x;
+    if (i < total_k) {
+      int part       = i / k;
+      size_t row_idx = (row * k) + (part * n_samples * k);
+      int col        = i % k;
+      heap.addThreadQ(inK[row_idx + col], inV[row_idx + col] + translations[part]);
+    }
+    heap.checkThreadQ(base + tpb >= limit_up);
   }
 
-  // Handle last remainder fraction of a warp of elements
-  if (i < total_k) {
-    translation = translations[part];
-    heap.addThreadQ(*inKStart, (*inVStart) + translation);
-  }
-
-  heap.reduce();
+  heap.finalBlockMerge();
 
   for (int i = threadIdx.x; i < k; i += tpb) {
     outK[row * k + i] = smemK[i];
@@ -112,37 +90,23 @@ inline void knn_merge_parts_impl(const value_t* inK,
   auto block              = dim3(n_threads);
 
   auto kInit = std::numeric_limits<value_t>::max();
-  auto vInit = -1;
+  auto vInit = static_cast<value_idx>(-1);
   knn_merge_parts_kernel<value_idx, value_t, warp_q, thread_q, n_threads>
     <<<grid, block, 0, stream>>>(
       inK, inV, outK, outV, n_samples, n_parts, kInit, vInit, k, translations);
-  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  knn_merge_parts_check_cuda(cudaPeekAtLastError());
 }
 
-/**
- * @brief Merge knn distances and index matrix, which have been partitioned
- * by row, into a single matrix with only the k-nearest neighbors.
- *
- * @param inK partitioned knn distance matrix
- * @param inV partitioned knn index matrix
- * @param outK merged knn distance matrix
- * @param outV merged knn index matrix
- * @param n_samples number of samples per partition
- * @param n_parts number of partitions
- * @param k number of neighbors per partition (also number of merged neighbors)
- * @param stream CUDA stream to use
- * @param translations mapping of index offsets for each partition
- */
-template <typename value_idx = std::int64_t, typename value_t = float>
-inline void knn_merge_parts(const value_t* inK,
-                            const value_idx* inV,
-                            value_t* outK,
-                            value_idx* outV,
-                            size_t n_samples,
-                            int n_parts,
-                            int k,
-                            cudaStream_t stream,
-                            value_idx* translations)
+template <typename value_idx, typename value_t>
+void knn_merge_parts(const value_t* inK,
+                     const value_idx* inV,
+                     value_t* outK,
+                     value_idx* outV,
+                     size_t n_samples,
+                     int n_parts,
+                     int k,
+                     cudaStream_t stream,
+                     value_idx* translations)
 {
   if (k == 1)
     knn_merge_parts_impl<value_idx, value_t, 1, 1>(
@@ -166,6 +130,6 @@ inline void knn_merge_parts(const value_t* inK,
     knn_merge_parts_impl<value_idx, value_t, 1024, 8>(
       inK, inV, outK, outV, n_samples, n_parts, k, stream, translations);
   else
-    THROW("Unimplemented for k=%d, knn_merge_parts works for k<=1024", k);
+    knn_merge_parts_unsupported_k(k);
 }
 }  // namespace cuvs::neighbors::detail
