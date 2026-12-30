@@ -13,6 +13,7 @@ import com.nvidia.cuvs.internal.common.CloseableHandle;
 import com.nvidia.cuvs.internal.panama.*;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.Objects;
 
 /**
  * A set of helpers to create various types of native CuVS "params" data structures.
@@ -37,6 +38,7 @@ public final class CuVSParamsHelper {
    * newer libcuvs_c that appended a field to it.
    */
   public static CloseableHandle createCagraSearchParams(CagraSearchParams params) {
+    Objects.requireNonNull(params, "search parameters cannot be null");
     CloseableHandle handle;
     try (var localArena = Arena.ofConfined()) {
       var paramsPtrPtr = localArena.allocate(cuvsCagraSearchParams_t);
@@ -85,6 +87,7 @@ public final class CuVSParamsHelper {
    * fills in {@code params}. See {@link #createCagraSearchParams} for why libcuvs_c allocates it.
    */
   static CloseableHandle createHnswSearchParams(HnswSearchParams params) {
+    Objects.requireNonNull(params, "search parameters cannot be null");
     try (var localArena = Arena.ofConfined()) {
       var paramsPtrPtr = localArena.allocate(cuvsHnswSearchParams_t);
       checkCuVSError(cuvsHnswSearchParamsCreate(paramsPtrPtr), "cuvsHnswSearchParamsCreate");

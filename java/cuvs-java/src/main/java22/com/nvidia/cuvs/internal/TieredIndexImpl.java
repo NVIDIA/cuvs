@@ -392,13 +392,14 @@ public class TieredIndexImpl implements TieredIndex {
 
       if (cagraParams != null) {
         CloseableHandle cagraParamsHandle = createCagraIndexParams();
-        handles.add(cagraParamsHandle);
         MemorySegment cagraParamsSeg = cagraParamsHandle.handle();
+        // Handles are closed in order, so this one has to come before cagraParamsHandle.
+        handles.add(restoreDefaultGraphBuildParams(cagraParamsSeg));
+        handles.add(cagraParamsHandle);
         CagraIndexImpl.populateIndexParamsFields(cagraParamsSeg, cagraParams);
         if (cagraParams.getCagraGraphBuildAlgo() != CagraGraphBuildAlgo.IVF_PQ) {
-          // cuvsCagraIndexParamsCreate allocates empty IVF-PQ parameters here, which libcuvs_c
-          // would
-          // misread as those of another algorithm.
+          // These are the empty IVF-PQ parameters from cuvsCagraIndexParamsCreate, which
+          // libcuvs_c would misread as those of another algorithm.
           cuvsCagraIndexParams.graph_build_params(cagraParamsSeg, MemorySegment.NULL);
         }
         cuvsTieredIndexParams.cagra_params(seg, cagraParamsSeg);
@@ -411,6 +412,28 @@ public class TieredIndexImpl implements TieredIndex {
       new CompositeCloseableHandle(MemorySegment.NULL, handles).close();
       throw e;
     }
+  }
+
+  /**
+   * Returns a handle that, when closed, puts back the IVF-PQ parameters {@code
+   * cuvsCagraIndexParamsCreate} allocated in {@code cagraParams}. {@code
+   * cuvsCagraIndexParamsDestroy} frees them only if they are still there and the build algorithm is
+   * IVF-PQ.
+   */
+  private static CloseableHandle restoreDefaultGraphBuildParams(MemorySegment cagraParams) {
+    MemorySegment defaultParams = cuvsCagraIndexParams.graph_build_params(cagraParams);
+    return new CloseableHandle() {
+      @Override
+      public MemorySegment handle() {
+        return defaultParams;
+      }
+
+      @Override
+      public void close() {
+        cuvsCagraIndexParams.build_algo(cagraParams, CagraGraphBuildAlgo.IVF_PQ.value);
+        cuvsCagraIndexParams.graph_build_params(cagraParams, defaultParams);
+      }
+    };
   }
 
   /**
