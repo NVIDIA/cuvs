@@ -1489,7 +1489,7 @@ if(NOT BUILD_CPU_ONLY)
     src/cluster/detail/kmeans_common_kernels.cu
     $<$<BOOL:${BUILD_MG_ALGOS}>:src/cluster/kmeans_fit_mg.cpp>
     src/cluster/kmeans_host.cpp
-    src/cluster/kmeans_superkmeans.cu
+    src/cluster/kmeans_superkmeans_pruned.cu
     src/cluster/single_linkage_float.cu
     src/cluster/spectral.cu
     src/core/core_host.cpp
