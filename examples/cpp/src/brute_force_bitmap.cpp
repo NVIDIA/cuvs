@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,14 +8,14 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/make_blobs.cuh>
 
 #include <iostream>
 
+#include "common.cuh"
+
 void load_dataset(const raft::device_resources& res, float* data_ptr, int n_vectors, int dim)
 {
-  raft::random::RngState rng(1234ULL);
-  raft::random::uniform(res, rng, data_ptr, n_vectors * dim, 0.1f, 2.0f);
+  generate_uniform(res, data_ptr, static_cast<size_t>(n_vectors) * dim, 0.1f, 2.0f, 1234ULL);
 }
 
 int main()

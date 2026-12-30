@@ -13,7 +13,6 @@
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <rmm/cuda_stream_pool.hpp>
 
 #include <array>

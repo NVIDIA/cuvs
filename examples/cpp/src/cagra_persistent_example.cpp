@@ -9,7 +9,6 @@
 #include <cuvs/neighbors/common.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <rmm/mr/arena_memory_resource.hpp>
 
 #include <chrono>

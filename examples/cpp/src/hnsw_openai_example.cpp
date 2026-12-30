@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,6 @@
 #include <memory>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/resources.hpp>
-#include <raft/random/make_blobs.cuh>
 #include <string>
 
 #include <cuvs/neighbors/cagra.hpp>
@@ -17,8 +16,6 @@
 #include <cuvs/util/host_memory.hpp>
 
 #include <rmm/mr/pool_memory_resource.hpp>
-
-#include "common.cuh"
 
 #include <cstdio>
 #include <cstdlib>  // for exit

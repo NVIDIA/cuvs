@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/make_blobs.cuh>
 
 #include <cuvs/neighbors/scann.hpp>
 
@@ -24,7 +23,9 @@ void scann_build_and_write(raft::device_resources const& dev_resources,
   // use default index parameters
   scann::index_params index_params;
 
+  // Builds a tree structure with 1000 leaves and 10 intermediate clusters
   index_params.n_leaves            = 1000;
+  index_params.n_coarse_clusters   = 10;
   index_params.kmeans_n_rows_train = 10000;
   index_params.partitioning_eta    = 2;
   index_params.soar_lambda         = 1.5;

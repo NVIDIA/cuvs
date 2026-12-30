@@ -47,7 +47,6 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/mdspan.hpp>
-#include <raft/random/make_blobs.cuh>
 
 #include <cuvs/neighbors/hnsw.hpp>
 #include <cuvs/preprocessing/quantize/scalar.hpp>

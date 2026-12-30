@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/random/make_blobs.cuh>
 
 #include <cuvs/neighbors/vamana.hpp>
 

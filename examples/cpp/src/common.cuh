@@ -5,34 +5,75 @@
 
 #pragma once
 
-#include <cstdint>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/host_mdarray.hpp>
-#include <raft/core/resource/thrust_policy.hpp>
-#include <raft/matrix/copy.cuh>
-#include <raft/random/make_blobs.cuh>
-#include <raft/random/sample_without_replacement.cuh>
 #include <raft/util/cudart_utils.hpp>
 
-#include <thrust/copy.h>
-#include <thrust/device_ptr.h>
-
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <fstream>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <vector>
+
+inline void generate_uniform(raft::device_resources const& dev_resources,
+                             float* data_ptr,
+                             size_t n_elements,
+                             float low,
+                             float high,
+                             uint64_t seed = 1234ULL)
+{
+  std::mt19937_64 gen(seed);
+  std::uniform_real_distribution<float> dist(low, high);
+  std::vector<float> host_data(n_elements);
+  for (size_t i = 0; i < n_elements; ++i) {
+    host_data[i] = dist(gen);
+  }
+  raft::update_device(
+    data_ptr, host_data.data(), n_elements, raft::resource::get_cuda_stream(dev_resources));
+  raft::resource::sync_stream(dev_resources);
+}
 
 // Fill dataset and queries with synthetic data.
-void generate_dataset(raft::device_resources const& dev_resources,
-                      raft::device_matrix_view<float, int64_t> dataset,
-                      raft::device_matrix_view<float, int64_t> queries)
+inline void generate_dataset(raft::device_resources const& dev_resources,
+                             raft::device_matrix_view<float, int64_t> dataset,
+                             raft::device_matrix_view<float, int64_t> queries)
 {
-  auto labels = raft::make_device_vector<int64_t, int64_t>(dev_resources, dataset.extent(0));
-  raft::random::make_blobs(dev_resources, dataset, labels.view());
-  raft::random::RngState r(1234ULL);
-  raft::random::uniform(dev_resources,
-                        r,
-                        raft::make_device_vector_view(queries.data_handle(), queries.size()),
-                        -1.0f,
-                        1.0f);
+  std::mt19937_64 gen(1234ULL);
+  constexpr int64_t n_clusters = 5;
+  int64_t n_rows               = dataset.extent(0);
+  int64_t n_cols               = dataset.extent(1);
+
+  std::uniform_real_distribution<float> center_dist(-10.0f, 10.0f);
+  std::normal_distribution<float> noise_dist(0.0f, 1.0f);
+  std::vector<float> centers(static_cast<size_t>(n_clusters * n_cols));
+  for (auto& v : centers) {
+    v = center_dist(gen);
+  }
+
+  std::vector<float> host_dataset(static_cast<size_t>(dataset.size()));
+  for (int64_t i = 0; i < n_rows; ++i) {
+    int64_t c = i % n_clusters;
+    for (int64_t j = 0; j < n_cols; ++j) {
+      host_dataset[static_cast<size_t>(i * n_cols + j)] =
+        centers[static_cast<size_t>(c * n_cols + j)] + noise_dist(gen);
+    }
+  }
+
+  std::uniform_real_distribution<float> query_dist(-1.0f, 1.0f);
+  std::vector<float> host_queries(static_cast<size_t>(queries.size()));
+  for (auto& v : host_queries) {
+    v = query_dist(gen);
+  }
+
+  auto stream = raft::resource::get_cuda_stream(dev_resources);
+  raft::update_device(dataset.data_handle(), host_dataset.data(), host_dataset.size(), stream);
+  raft::update_device(queries.data_handle(), host_queries.data(), host_queries.size(), stream);
+  raft::resource::sync_stream(dev_resources, stream);
 }
 
 // Copy the results to host and print a few samples
@@ -47,10 +88,12 @@ void print_results(raft::device_resources const& dev_resources,
 
   cudaStream_t stream = raft::resource::get_cuda_stream(dev_resources).get();
 
-  raft::copy(neighbors_host.data_handle(), neighbors.data_handle(), neighbors.size(), stream);
-  raft::copy(distances_host.data_handle(), distances.data_handle(), distances.size(), stream);
+  raft::update_host(
+    neighbors_host.data_handle(), neighbors.data_handle(), neighbors.size(), stream);
+  raft::update_host(
+    distances_host.data_handle(), distances.data_handle(), distances.size(), stream);
 
-  // The calls to RAFT algorithms and  raft::copy is asynchronous.
+  // The calls to RAFT algorithms and raft::update_host are asynchronous.
   // We need to sync the stream before accessing the data.
   raft::resource::sync_stream(dev_resources, stream);
 
@@ -63,7 +106,7 @@ void print_results(raft::device_resources const& dev_resources,
 }
 
 /** Subsample the dataset to create a training set*/
-raft::device_matrix<float, int64_t> subsample(
+inline raft::device_matrix<float, int64_t> subsample(
   raft::device_resources const& dev_resources,
   raft::device_matrix_view<const float, int64_t> dataset,
   raft::device_vector_view<const int64_t, int64_t> data_indices,
@@ -74,15 +117,26 @@ raft::device_matrix<float, int64_t> subsample(
   int64_t n_train   = n_samples * fraction;
   auto trainset     = raft::make_device_matrix<float, int64_t>(dev_resources, n_train, n_dim);
 
-  int seed = 137;
-  raft::random::RngState rng(seed);
-  auto train_indices = raft::make_device_vector<int64_t>(dev_resources, n_train);
+  auto stream = raft::resource::get_cuda_stream(dev_resources);
+  std::vector<int64_t> host_indices(static_cast<size_t>(data_indices.size()));
+  std::vector<float> host_dataset(static_cast<size_t>(dataset.size()));
+  raft::update_host(host_indices.data(), data_indices.data_handle(), host_indices.size(), stream);
+  raft::update_host(host_dataset.data(), dataset.data_handle(), host_dataset.size(), stream);
+  raft::resource::sync_stream(dev_resources, stream);
 
-  raft::random::sample_without_replacement(
-    dev_resources, rng, data_indices, std::nullopt, train_indices.view(), std::nullopt);
+  std::mt19937_64 rng(137ULL);
+  std::shuffle(host_indices.begin(), host_indices.end(), rng);
 
-  raft::matrix::copy_rows(
-    dev_resources, dataset, trainset.view(), raft::make_const_mdspan(train_indices.view()));
+  std::vector<float> host_trainset(static_cast<size_t>(n_train * n_dim));
+  for (int64_t i = 0; i < n_train; ++i) {
+    int64_t src_row = host_indices[static_cast<size_t>(i)];
+    std::copy_n(host_dataset.data() + static_cast<size_t>(src_row * n_dim),
+                static_cast<size_t>(n_dim),
+                host_trainset.data() + static_cast<size_t>(i * n_dim));
+  }
+
+  raft::update_device(trainset.data_handle(), host_trainset.data(), host_trainset.size(), stream);
+  raft::resource::sync_stream(dev_resources, stream);
 
   return trainset;
 }
@@ -99,7 +153,7 @@ raft::device_matrix<T, idxT> read_bin_dataset(raft::device_resources const& dev_
   datafile.read((char*)&N, sizeof(uint32_t));
   datafile.read((char*)&dim, sizeof(uint32_t));
 
-  if (N > max_N) N = max_N;
+  if (N > static_cast<uint32_t>(max_N)) N = static_cast<uint32_t>(max_N);
   printf("Read in file - N:%u, dim:%u\n", N, dim);
   std::vector<T> data;
   data.resize((size_t)N * (size_t)dim);
@@ -107,10 +161,11 @@ raft::device_matrix<T, idxT> read_bin_dataset(raft::device_resources const& dev_
   datafile.close();
 
   auto dataset = raft::make_device_matrix<T, idxT>(dev_resources, N, dim);
-  raft::copy(dataset.data_handle(),
-             data.data(),
-             data.size(),
-             raft::resource::get_cuda_stream(dev_resources));
+  raft::update_device(dataset.data_handle(),
+                      data.data(),
+                      data.size(),
+                      raft::resource::get_cuda_stream(dev_resources));
+  raft::resource::sync_stream(dev_resources);
 
   return dataset;
 }

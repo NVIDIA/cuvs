@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,7 +8,6 @@
 #include <cuvs/neighbors/ivf_flat.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/linalg/map.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -61,7 +60,13 @@ void ivf_flat_build_extend_search(raft::device_resources const& dev_resources,
 
   // Define dataset indices.
   auto data_indices = raft::make_device_vector<int64_t, int64_t>(dev_resources, dataset.extent(0));
-  raft::linalg::map_offset(dev_resources, data_indices.view(), raft::identity_op{});
+  std::vector<int64_t> host_indices(static_cast<size_t>(dataset.extent(0)));
+  std::iota(host_indices.begin(), host_indices.end(), int64_t{0});
+  raft::update_device(data_indices.data_handle(),
+                      host_indices.data(),
+                      host_indices.size(),
+                      raft::resource::get_cuda_stream(dev_resources));
+  raft::resource::sync_stream(dev_resources);
 
   // Sub-sample the dataset to create a training set.
   auto trainset =

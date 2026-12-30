@@ -6,11 +6,12 @@
 #include <cuvs/core/bloom_filter.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 
-#include <raft/core/copy.cuh>
+#include <raft/core/copy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
-#include <raft/random/rng.cuh>
+
+#include "common.cuh"
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -58,9 +59,8 @@ int main()
   auto dataset = raft::make_device_matrix<float, int64_t>(res, n_rows, n_dim);
   auto queries = raft::make_device_matrix<float, int64_t>(res, n_queries, n_dim);
 
-  raft::random::RngState rng(1234ULL);
-  raft::random::uniform(res, rng, dataset.data_handle(), dataset.size(), -1.0f, 1.0f);
-  raft::random::uniform(res, rng, queries.data_handle(), queries.size(), -1.0f, 1.0f);
+  generate_uniform(res, dataset.data_handle(), dataset.size(), -1.0f, 1.0f, 1234ULL);
+  generate_uniform(res, queries.data_handle(), queries.size(), -1.0f, 1.0f, 5678ULL);
 
   cuvs::neighbors::cagra::index_params index_params;
   index_params.metric                    = cuvs::distance::DistanceType::L2Expanded;
