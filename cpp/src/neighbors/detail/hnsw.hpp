@@ -10,7 +10,6 @@
 #include "hnsw_half_distance.hpp"
 #include "hnsw_layered_format.hpp"
 
-#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/hnsw.hpp>
 #include <cuvs/util/file_io.hpp>
@@ -57,6 +56,12 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CUVS_HNSW_NOINLINE __attribute__((noinline))
+#else
+#define CUVS_HNSW_NOINLINE
+#endif
 
 namespace cuvs::neighbors::hnsw::detail {
 
@@ -186,6 +191,113 @@ inline constexpr bool is_device_cagra_hnsw_export_index_v =
 // natively with the patch cuVS applies. We could potentially remove
 // all the hardcodes and propagate templates throughout hnswlib, but
 // as of now it's not needed.
+
+template <typename T>
+struct cagra_export_view {
+  bool is_host_index                  = false;
+  int64_t size                        = 0;
+  int64_t dim                         = 0;
+  uint32_t graph_degree               = 0;
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded;
+  const uint32_t* graph_data          = nullptr;
+  int64_t graph_rows                  = 0;
+  int64_t graph_cols                  = 0;
+  const T* device_dataset_data        = nullptr;
+  int64_t device_dataset_rows         = 0;
+  int64_t device_dataset_dim          = 0;
+  int64_t device_dataset_stride       = 0;
+  const std::optional<cuvs::util::file_descriptor>* graph_fd   = nullptr;
+  const std::optional<cuvs::util::file_descriptor>* dataset_fd = nullptr;
+  const std::optional<cuvs::util::file_descriptor>* mapping_fd = nullptr;
+};
+
+template <typename T, typename CagraIndexT>
+cagra_export_view<T> make_cagra_export_view(const CagraIndexT& cagra_index)
+{
+  cagra_export_view<T> v;
+  v.is_host_index = is_host_cagra_hnsw_export_index_v<T, CagraIndexT>;
+  v.size          = static_cast<int64_t>(cagra_index.size());
+  v.dim           = static_cast<int64_t>(cagra_index.dim());
+  v.graph_degree  = static_cast<uint32_t>(cagra_index.graph_degree());
+  v.metric        = cagra_index.metric();
+  auto g          = cagra_index.graph();
+  v.graph_data    = g.data_handle();
+  v.graph_rows    = g.extent(0);
+  v.graph_cols    = g.extent(1);
+  if constexpr (!is_host_cagra_hnsw_export_index_v<T, CagraIndexT>) {
+    auto dv                 = cagra_index.dataset();
+    auto dcv                = dv.data_const_view();
+    v.device_dataset_data   = dcv.data_handle();
+    v.device_dataset_rows   = dv.n_rows();
+    v.device_dataset_dim    = dv.dim();
+    v.device_dataset_stride = dcv.stride(0);
+  }
+  v.graph_fd   = &cagra_index.graph_fd();
+  v.dataset_fd = &cagra_index.dataset_fd();
+  v.mapping_fd = &cagra_index.mapping_fd();
+  return v;
+}
+
+template <typename T, typename IdxT>
+struct batch_reader_ref {
+  using fn_t = void (*)(void*,
+                        int64_t,
+                        int64_t,
+                        raft::host_matrix_view<IdxT, int64_t, raft::row_major>,
+                        raft::host_matrix_view<T, int64_t, raft::row_major>,
+                        raft::host_vector_view<uint32_t, int64_t>);
+  void* ctx  = nullptr;
+  fn_t fn    = nullptr;
+
+  template <typename F>
+  static batch_reader_ref from(F& f)
+  {
+    return batch_reader_ref{&f,
+                            [](void* p,
+                               int64_t start_row,
+                               int64_t rows_to_read,
+                               raft::host_matrix_view<IdxT, int64_t, raft::row_major> graph_buf,
+                               raft::host_matrix_view<T, int64_t, raft::row_major> dataset_buf,
+                               raft::host_vector_view<uint32_t, int64_t> label_buf) {
+                              (*static_cast<F*>(p))(
+                                start_row, rows_to_read, graph_buf, dataset_buf, label_buf);
+                            }};
+  }
+
+  void operator()(int64_t start_row,
+                  int64_t rows_to_read,
+                  raft::host_matrix_view<IdxT, int64_t, raft::row_major> graph_buf,
+                  raft::host_matrix_view<T, int64_t, raft::row_major> dataset_buf,
+                  raft::host_vector_view<uint32_t, int64_t> label_buf) const
+  {
+    fn(ctx, start_row, rows_to_read, graph_buf, dataset_buf, label_buf);
+  }
+};
+
+template <typename IdxT>
+struct upper_layer_callback_ref {
+  using fn_t = void (*)(void*, size_t, size_t, const raft::host_matrix<IdxT, int64_t>&);
+  void* ctx  = nullptr;
+  fn_t fn    = nullptr;
+
+  template <typename F>
+  static upper_layer_callback_ref from(F& f)
+  {
+    return upper_layer_callback_ref{
+      &f,
+      [](void* p, size_t pt_level, size_t start_idx, const raft::host_matrix<IdxT, int64_t>& n) {
+        (*static_cast<F*>(p))(pt_level, start_idx, n);
+      }};
+  }
+
+  void operator()(size_t pt_level,
+                  size_t start_idx,
+                  const raft::host_matrix<IdxT, int64_t>& neighbors) const
+  {
+    fn(ctx, pt_level, start_idx, neighbors);
+  }
+};
+
 template <typename T>
 struct hnsw_dist_t {
   using type = void;
@@ -392,42 +504,12 @@ struct index_impl : index<T> {
   std::optional<cuvs::util::file_descriptor> hnsw_fd_;
 };
 
-template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
-std::enable_if_t<hierarchy == HnswHierarchy::NONE && is_cagra_hnsw_export_index_v<T, CagraIndexT>,
-                 std::unique_ptr<index<T>>>
-from_cagra(raft::resources const& res,
-           const index_params& params,
-           CagraIndexT const& cagra_index,
-           std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
-{
-  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::from_cagra<NONE>");
-  std::random_device dev;
-  std::mt19937 rng(dev());
-  std::uniform_int_distribution<std::mt19937::result_type> dist(0);
-  auto uuid            = std::to_string(dist(rng));
-  std::string filepath = "/tmp/" + uuid + ".bin";
-  cuvs::neighbors::cagra::serialize_to_hnswlib(res, filepath, cagra_index, dataset);
-
-  index<T>* hnsw_index = nullptr;
-  int dim;
-  if (dataset.has_value()) {
-    dim = dataset.value().extent(1);
-  } else {
-    dim = cagra_index.dim();
-  }
-
-  cuvs::neighbors::hnsw::deserialize(res, params, filepath, dim, cagra_index.metric(), &hnsw_index);
-  std::filesystem::remove(filepath);
-  return std::unique_ptr<index<T>>(hnsw_index);
-}
-
-template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
-std::enable_if_t<hierarchy == HnswHierarchy::CPU && is_cagra_hnsw_export_index_v<T, CagraIndexT>,
-                 std::unique_ptr<index<T>>>
-from_cagra(raft::resources const& res,
-           const index_params& params,
-           CagraIndexT const& cagra_index,
-           std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
+template <typename T>
+CUVS_HNSW_NOINLINE std::unique_ptr<index<T>> from_cagra_cpu(
+  raft::resources const& res,
+  const index_params& params,
+  cagra_export_view<T> const& cagra_index,
+  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
 {
   common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::from_cagra<CPU>");
   auto host_dataset = raft::make_host_matrix<T, int64_t>(0, 0);
@@ -435,33 +517,33 @@ from_cagra(raft::resources const& res,
     host_dataset.data_handle(), host_dataset.extent(0), host_dataset.extent(1));
   if (dataset.has_value()) {
     host_dataset_view = dataset.value();
-  } else if constexpr (is_host_cagra_hnsw_export_index_v<T, CagraIndexT>) {
+  } else if (cagra_index.is_host_index) {
     RAFT_FAIL("hnsw::from_cagra<CPU> requires dataset for host CAGRA index");
   } else {
     // move dataset to host, remove padding
-    auto dataset_view = cagra_index.dataset();
-    RAFT_EXPECTS(dataset_view.n_rows() > 0,
+    RAFT_EXPECTS(cagra_index.device_dataset_rows > 0,
                  "Invalid CAGRA dataset of size 0, shape %zux%zu",
-                 static_cast<size_t>(dataset_view.n_rows()),
-                 static_cast<size_t>(dataset_view.dim()));
-    host_dataset = raft::make_host_matrix<T, int64_t>(dataset_view.n_rows(), dataset_view.dim());
+                 static_cast<size_t>(cagra_index.device_dataset_rows),
+                 static_cast<size_t>(cagra_index.device_dataset_dim));
+    host_dataset = raft::make_host_matrix<T, int64_t>(cagra_index.device_dataset_rows,
+                                                      cagra_index.device_dataset_dim);
     raft::copy_matrix(host_dataset.data_handle(),
                       host_dataset.extent(1),
-                      dataset_view.data_const_view().data_handle(),
-                      dataset_view.data_const_view().stride(0),
+                      cagra_index.device_dataset_data,
+                      cagra_index.device_dataset_stride,
                       host_dataset.extent(1),
-                      dataset_view.n_rows(),
+                      cagra_index.device_dataset_rows,
                       raft::resource::get_cuda_stream(res));
     raft::resource::sync_stream(res);
     host_dataset_view = host_dataset.view();
   }
   // build upper layers of hnsw index
   int dim         = host_dataset_view.extent(1);
-  auto hnsw_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric(), hierarchy);
+  auto hnsw_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric, HnswHierarchy::CPU);
   auto appr_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
     hnsw_index->get_space(),
     host_dataset_view.extent(0),
-    (cagra_index.graph().extent(1) + 1) / 2,
+    (cagra_index.graph_cols + 1) / 2,
     params.ef_construction);
   appr_algo->base_layer_init = false;  // tell hnswlib to build upper layers only
   [[maybe_unused]] const int nt_add =
@@ -474,14 +556,17 @@ from_cagra(raft::resources const& res,
   appr_algo->base_layer_init = true;  // reset to true to allow addition of new points
 
   // move cagra graph to host or access it from host if available
-  auto host_graph_view = cagra_index.graph();
-  auto host_graph      = raft::make_host_matrix<uint32_t, int64_t>(0, 0);
-  if (!raft::is_host_accessible(
-        raft::get_pointer_memory_info(host_graph_view.data_handle()).type)) {
+  auto host_graph_view = raft::make_host_matrix_view<const uint32_t, int64_t, raft::row_major>(
+    cagra_index.graph_data, cagra_index.graph_rows, cagra_index.graph_cols);
+  auto host_graph = raft::make_host_matrix<uint32_t, int64_t>(0, 0);
+  if (!raft::is_host_accessible(raft::get_pointer_memory_info(cagra_index.graph_data).type)) {
     // copy cagra graph to host
-    host_graph = raft::make_host_matrix<uint32_t, int64_t>(host_graph_view.extent(0),
-                                                           host_graph_view.extent(1));
-    raft::copy(res, host_graph.view(), host_graph_view);
+    host_graph =
+      raft::make_host_matrix<uint32_t, int64_t>(cagra_index.graph_rows, cagra_index.graph_cols);
+    raft::copy(res,
+               host_graph.view(),
+               raft::make_device_matrix_view<const uint32_t, int64_t, raft::row_major>(
+                 cagra_index.graph_data, cagra_index.graph_rows, cagra_index.graph_cols));
     raft::resource::sync_stream(res);
     host_graph_view = host_graph.view();
   }
@@ -686,6 +771,230 @@ inline auto make_hnsw_level_plan_from_levels(raft::resources const& res,
   return plan;
 }
 
+struct hnsw_storage_view {
+  char* data_level0_memory;
+  char** link_lists;
+  std::vector<int>* element_levels;
+  size_t offset_level0;
+  size_t size_data_per_element;
+  size_t label_offset;
+  size_t offset_data;
+  size_t data_size;
+  size_t size_links_level0;
+  size_t size_links_per_element;
+  size_t maxM;
+  size_t maxM0;
+  size_t M;
+  double mult;
+  size_t ef_construction;
+  int* maxlevel;
+  hnswlib::tableint* enterpoint_node;
+  void* rng_ctx;
+  int (*get_random_level)(void*, double);
+
+  hnswlib::linklistsizeint* get_linklist0(hnswlib::tableint internal_id) const
+  {
+    return reinterpret_cast<hnswlib::linklistsizeint*>(
+      data_level0_memory + static_cast<size_t>(internal_id) * size_data_per_element +
+      offset_level0);
+  }
+
+  char* get_data_by_internal_id(hnswlib::tableint internal_id) const
+  {
+    return data_level0_memory + static_cast<size_t>(internal_id) * size_data_per_element +
+           offset_data;
+  }
+
+  hnswlib::labeltype* get_external_label_ptr(hnswlib::tableint internal_id) const
+  {
+    return reinterpret_cast<hnswlib::labeltype*>(
+      data_level0_memory + static_cast<size_t>(internal_id) * size_data_per_element + label_offset);
+  }
+
+  hnswlib::linklistsizeint* get_linklist(hnswlib::tableint internal_id, int level) const
+  {
+    return reinterpret_cast<hnswlib::linklistsizeint*>(
+      link_lists[internal_id] + static_cast<size_t>(level - 1) * size_links_per_element);
+  }
+
+  void set_list_count(hnswlib::linklistsizeint* ptr, unsigned short int size) const
+  {
+    std::memcpy(ptr, &size, sizeof(size));
+  }
+};
+
+template <typename HnswAlgo>
+inline hnsw_storage_view make_hnsw_storage_view(HnswAlgo& appr_algo)
+{
+  return hnsw_storage_view{
+    appr_algo.data_level0_memory_,
+    appr_algo.linkLists_,
+    &appr_algo.element_levels_,
+    appr_algo.offsetLevel0_,
+    appr_algo.size_data_per_element_,
+    appr_algo.label_offset_,
+    appr_algo.offsetData_,
+    appr_algo.data_size_,
+    appr_algo.size_links_level0_,
+    appr_algo.size_links_per_element_,
+    appr_algo.maxM_,
+    appr_algo.maxM0_,
+    appr_algo.M_,
+    appr_algo.mult_,
+    appr_algo.ef_construction_,
+    &appr_algo.maxlevel_,
+    &appr_algo.enterpoint_node_,
+    &appr_algo,
+    [](void* p, double mult) -> int { return static_cast<HnswAlgo*>(p)->getRandomLevel(mult); }};
+}
+
+struct cagra_export_view_raw {
+  bool is_host_index                  = false;
+  int64_t size                        = 0;
+  int64_t dim                         = 0;
+  uint32_t graph_degree               = 0;
+  cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded;
+  const uint32_t* graph_data          = nullptr;
+  int64_t graph_rows                  = 0;
+  int64_t graph_cols                  = 0;
+  const void* device_dataset_data     = nullptr;
+  int64_t device_dataset_rows         = 0;
+  int64_t device_dataset_dim          = 0;
+  int64_t device_dataset_stride       = 0;
+  const std::optional<cuvs::util::file_descriptor>* graph_fd   = nullptr;
+  const std::optional<cuvs::util::file_descriptor>* dataset_fd = nullptr;
+  const std::optional<cuvs::util::file_descriptor>* mapping_fd = nullptr;
+};
+
+template <typename T>
+inline cagra_export_view_raw to_raw_export_view(const cagra_export_view<T>& v)
+{
+  return cagra_export_view_raw{v.is_host_index,
+                               v.size,
+                               v.dim,
+                               v.graph_degree,
+                               v.metric,
+                               v.graph_data,
+                               v.graph_rows,
+                               v.graph_cols,
+                               v.device_dataset_data,
+                               v.device_dataset_rows,
+                               v.device_dataset_dim,
+                               v.device_dataset_stride,
+                               v.graph_fd,
+                               v.dataset_fd,
+                               v.mapping_fd};
+}
+
+using all_neighbors_raw_fn = void (*)(raft::resources const&,
+                                      void const*,
+                                      int64_t,
+                                      int64_t,
+                                      raft::host_matrix_view<uint32_t, int64_t, raft::row_major>,
+                                      cuvs::distance::DistanceType);
+
+template <typename T>
+CUVS_HNSW_NOINLINE void all_neighbors_graph_raw_adapter(
+  raft::resources const& res,
+  void const* queries_data,
+  int64_t n_queries,
+  int64_t dim,
+  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> neighbors,
+  cuvs::distance::DistanceType metric)
+{
+  auto view = raft::make_host_matrix_view<const T, int64_t, raft::row_major>(
+    static_cast<T const*>(queries_data), n_queries, dim);
+  all_neighbors_graph(res, view, neighbors, metric);
+}
+
+struct raw_batch_reader_ref {
+  using fn_t = void (*)(void*,
+                        int64_t,
+                        int64_t,
+                        raft::host_matrix_view<uint32_t, int64_t, raft::row_major>,
+                        raft::host_matrix_view<uint8_t, int64_t, raft::row_major>,
+                        raft::host_vector_view<uint32_t, int64_t>);
+  void* ctx  = nullptr;
+  fn_t fn    = nullptr;
+
+  template <typename F>
+  static raw_batch_reader_ref from(F& f)
+  {
+    return raw_batch_reader_ref{
+      &f,
+      [](void* p,
+         int64_t start_row,
+         int64_t rows_to_read,
+         raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph_buf,
+         raft::host_matrix_view<uint8_t, int64_t, raft::row_major> dataset_buf,
+         raft::host_vector_view<uint32_t, int64_t> label_buf) {
+        (*static_cast<F*>(p))(start_row, rows_to_read, graph_buf, dataset_buf, label_buf);
+      }};
+  }
+
+  void operator()(int64_t start_row,
+                  int64_t rows_to_read,
+                  raft::host_matrix_view<uint32_t, int64_t, raft::row_major> graph_buf,
+                  raft::host_matrix_view<uint8_t, int64_t, raft::row_major> dataset_buf,
+                  raft::host_vector_view<uint32_t, int64_t> label_buf) const
+  {
+    fn(ctx, start_row, rows_to_read, graph_buf, dataset_buf, label_buf);
+  }
+};
+
+CUVS_HNSW_NOINLINE inline auto make_random_hnsw_level_plan_raw(raft::resources const& res,
+                                                               size_t n_rows,
+                                                               const hnsw_storage_view& storage,
+                                                               const char* log_prefix)
+  -> hnsw_level_plan
+{
+  auto levels = raft::make_host_vector<uint8_t, int64_t>(res, n_rows);
+  for (int64_t i = 0; i < static_cast<int64_t>(n_rows); ++i) {
+    const auto pt_level = storage.get_random_level(storage.rng_ctx, storage.mult);
+    RAFT_EXPECTS(pt_level <= std::numeric_limits<uint8_t>::max(),
+                 "HNSW serialization only supports levels up to %u",
+                 static_cast<unsigned int>(std::numeric_limits<uint8_t>::max()));
+    levels(i) = static_cast<uint8_t>(pt_level);
+  }
+
+  return make_hnsw_level_plan_from_levels(res, n_rows, std::move(levels), true, log_prefix);
+}
+
+CUVS_HNSW_NOINLINE inline void build_hnsw_upper_layer_graphs_raw(
+  raft::resources const& res,
+  const uint8_t* promoted_bytes,
+  size_t dim,
+  size_t elem_size,
+  const hnsw_level_plan& plan,
+  size_t M,
+  cuvs::distance::DistanceType metric,
+  all_neighbors_raw_fn compute_neighbors,
+  upper_layer_callback_ref<uint32_t> callback)
+{
+  const size_t row_bytes = dim * elem_size;
+  for (size_t pt_level = 1; pt_level < plan.hist.size(); ++pt_level) {
+    const auto start_idx     = plan.offsets[pt_level - 1];
+    const auto removed_rows  = start_idx - plan.offsets[0];
+    const auto row_count     = plan.n_rows - start_idx;
+    const auto neighbor_size = hnsw_upper_layer_degree(row_count, M);
+
+    RAFT_LOG_INFO("Layered HNSW artifact: computing upper-layer neighbors level=%zu", pt_level);
+    auto host_neighbors = raft::make_host_matrix<uint32_t, int64_t>(
+      static_cast<int64_t>(row_count), static_cast<int64_t>(neighbor_size));
+
+    if (neighbor_size > 0) {
+      compute_neighbors(res,
+                        promoted_bytes + removed_rows * row_bytes,
+                        static_cast<int64_t>(row_count),
+                        static_cast<int64_t>(dim),
+                        host_neighbors.view(),
+                        metric);
+    }
+
+    callback(pt_level, start_idx, host_neighbors);
+  }
+}
+
 template <typename HnswAlgo>
 auto make_random_hnsw_level_plan(raft::resources const& res,
                                  size_t n_rows,
@@ -704,14 +1013,14 @@ auto make_random_hnsw_level_plan(raft::resources const& res,
   return make_hnsw_level_plan_from_levels(res, n_rows, std::move(levels), true, log_prefix);
 }
 
-template <typename T, typename IdxT, typename Callback>
-void build_hnsw_upper_layer_graphs(
+template <typename T, typename IdxT>
+void build_hnsw_upper_layer_graphs_impl(
   raft::resources const& res,
   raft::host_matrix_view<const T, int64_t, raft::row_major> promoted_dataset,
   const hnsw_level_plan& plan,
   size_t M,
   cuvs::distance::DistanceType metric,
-  Callback&& callback)
+  upper_layer_callback_ref<IdxT> callback)
 {
   static_assert(std::is_same_v<IdxT, uint32_t>,
                 "HNSW upper-layer graph construction expects uint32_t neighbor ids");
@@ -737,6 +1046,19 @@ void build_hnsw_upper_layer_graphs(
 
     callback(pt_level, start_idx, host_neighbors);
   }
+}
+
+template <typename T, typename IdxT, typename Callback>
+void build_hnsw_upper_layer_graphs(
+  raft::resources const& res,
+  raft::host_matrix_view<const T, int64_t, raft::row_major> promoted_dataset,
+  const hnsw_level_plan& plan,
+  size_t M,
+  cuvs::distance::DistanceType metric,
+  Callback&& callback)
+{
+  build_hnsw_upper_layer_graphs_impl<T, IdxT>(
+    res, promoted_dataset, plan, M, metric, upper_layer_callback_ref<IdxT>::from(callback));
 }
 
 struct layered_hnsw_layer_info {
@@ -953,19 +1275,18 @@ inline auto open_layered_dataset_file(const std::string& path) -> npy_file
           false};
 }
 
-template <typename T, typename CagraIndexT>
-void write_layered_base_links_from_disk(const CagraIndexT& index_,
-                                        const cuvs::util::file_descriptor& output_fd,
-                                        size_t base_nodes_offset,
-                                        size_t base_links_offset,
-                                        size_t base_link_row_bytes,
-                                        size_t maxM0)
+inline void write_layered_base_links_from_disk(
+  const std::optional<cuvs::util::file_descriptor>& graph_fd_opt,
+  const std::optional<cuvs::util::file_descriptor>& mapping_fd_opt,
+  int64_t index_size,
+  uint32_t index_graph_degree,
+  const cuvs::util::file_descriptor& output_fd,
+  size_t base_nodes_offset,
+  size_t base_links_offset,
+  size_t base_link_row_bytes,
+  size_t maxM0)
 {
-  using IdxT = typename CagraIndexT::index_type;
-  static_assert(std::is_same_v<IdxT, uint32_t>,
-                "Layered HNSW artifacts store topology ids as uint32_t");
-  const auto& graph_fd_opt   = index_.graph_fd();
-  const auto& mapping_fd_opt = index_.mapping_fd();
+  using IdxT = uint32_t;
   RAFT_EXPECTS(graph_fd_opt.has_value() && graph_fd_opt->is_valid(),
                "Graph file descriptor is not available");
   RAFT_EXPECTS(mapping_fd_opt.has_value() && mapping_fd_opt->is_valid(),
@@ -989,14 +1310,14 @@ void write_layered_base_links_from_disk(const CagraIndexT& index_,
                "Mapping elements (%zu) != graph rows (%zu)",
                mapping_npy.shape[0],
                n_rows);
-  RAFT_EXPECTS(n_rows == static_cast<size_t>(index_.size()),
+  RAFT_EXPECTS(n_rows == static_cast<size_t>(index_size),
                "Graph rows (%zu) != index size (%zu)",
                n_rows,
-               static_cast<size_t>(index_.size()));
-  RAFT_EXPECTS(degree == static_cast<size_t>(index_.graph_degree()),
+               static_cast<size_t>(index_size));
+  RAFT_EXPECTS(degree == static_cast<size_t>(index_graph_degree),
                "Graph degree (%zu) != index graph degree (%zu)",
                degree,
-               static_cast<size_t>(index_.graph_degree()));
+               static_cast<size_t>(index_graph_degree));
   RAFT_EXPECTS(degree > 0, "Graph degree must be nonzero");
   RAFT_EXPECTS(
     degree <= maxM0, "Base graph degree (%zu) must not exceed HNSW maxM0 (%zu)", degree, maxM0);
@@ -1142,48 +1463,45 @@ void write_layered_base_links_from_disk(const CagraIndexT& index_,
     to_gib(link_bytes_written));
 }
 
-template <typename T, typename CagraIndexT>
-auto serialize_to_layered_hnswlib_from_disk(
+CUVS_HNSW_NOINLINE inline auto serialize_to_layered_hnswlib_from_disk_raw(
   raft::resources const& res,
-  const cuvs::neighbors::hnsw::index_params& params,
-  const CagraIndexT& index_,
-  raft::host_matrix_view<const T, int64_t, raft::row_major> dataset) -> std::string
+  const cagra_export_view_raw& index_,
+  const void* dataset_data,
+  int64_t dataset_rows,
+  int64_t dataset_cols,
+  size_t elem_size,
+  layered_hnsw_dtype dtype_code,
+  const hnsw_storage_view& storage,
+  all_neighbors_raw_fn compute_neighbors) -> std::string
 {
-  using IdxT = typename CagraIndexT::index_type;
-  static_assert(is_cagra_hnsw_export_index_v<T, CagraIndexT>,
-                "Layered HNSW serialization expects a CAGRA index type");
+  using IdxT = uint32_t;
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("hnsw::serialize_layered");
   const auto total_start_time = std::chrono::steady_clock::now();
 
-  RAFT_EXPECTS(index_.graph_fd().has_value() && index_.mapping_fd().has_value(),
+  RAFT_EXPECTS(index_.graph_fd->has_value() && index_.mapping_fd->has_value(),
                "Layered HNSW serialization requires a disk-backed ACE graph and mapping.");
-  RAFT_EXPECTS(static_cast<size_t>(dataset.extent(0)) == static_cast<size_t>(index_.size()),
+  RAFT_EXPECTS(static_cast<size_t>(dataset_rows) == static_cast<size_t>(index_.size),
                "Dataset rows (%zu) must match index size (%zu)",
-               static_cast<size_t>(dataset.extent(0)),
-               static_cast<size_t>(index_.size()));
-  RAFT_EXPECTS(static_cast<size_t>(dataset.extent(1)) == static_cast<size_t>(index_.dim()),
+               static_cast<size_t>(dataset_rows),
+               static_cast<size_t>(index_.size));
+  RAFT_EXPECTS(static_cast<size_t>(dataset_cols) == static_cast<size_t>(index_.dim),
                "Dataset cols (%zu) must match index dimensions (%zu)",
-               static_cast<size_t>(dataset.extent(1)),
-               static_cast<size_t>(index_.dim()));
+               static_cast<size_t>(dataset_cols),
+               static_cast<size_t>(index_.dim));
 
-  const auto graph_path = index_.graph_fd()->get_path();
+  const auto graph_path = (*index_.graph_fd)->get_path();
   RAFT_EXPECTS(!graph_path.empty(), "Unable to get path from graph file descriptor");
   const auto ace_dir       = std::filesystem::path(graph_path).parent_path();
   const auto artifact_file = ace_dir / "hnsw_index.cuvs";
   std::filesystem::create_directories(ace_dir);
 
-  auto n_rows           = static_cast<size_t>(index_.size());
-  auto dim              = static_cast<size_t>(index_.dim());
-  auto graph_degree_int = static_cast<int>(index_.graph_degree());
-
-  auto hnsw_index =
-    std::make_unique<index_impl<T>>(index_.dim(), index_.metric(), params.hierarchy);
-  auto appr_algo = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-    hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
+  auto n_rows           = static_cast<size_t>(index_.size);
+  auto dim              = static_cast<size_t>(index_.dim);
+  auto graph_degree_int = static_cast<int>(index_.graph_degree);
 
   RAFT_LOG_INFO("Layered HNSW artifact: generating hierarchy levels");
   const auto hierarchy_start_time = std::chrono::steady_clock::now();
-  auto hierarchy                  = make_random_hnsw_level_plan(res, n_rows, *appr_algo, nullptr);
+  auto hierarchy                  = make_random_hnsw_level_plan_raw(res, n_rows, storage, nullptr);
   const auto hierarchy_elapsed_ms = elapsed_ms_since(hierarchy_start_time);
   RAFT_LOG_INFO(
     "Layered HNSW artifact: hierarchy levels generated in %ld ms (max_level=%d promoted=%zu)",
@@ -1194,26 +1512,26 @@ auto serialize_to_layered_hnswlib_from_disk(
   layered_hnsw_file_metadata metadata;
   metadata.n_rows          = n_rows;
   metadata.dim             = dim;
-  metadata.M               = appr_algo->M_;
-  metadata.maxM            = appr_algo->maxM_;
-  metadata.maxM0           = appr_algo->maxM0_;
-  metadata.ef_construction = appr_algo->ef_construction_;
-  metadata.mult            = appr_algo->mult_;
+  metadata.M               = storage.M;
+  metadata.maxM            = storage.maxM;
+  metadata.maxM0           = storage.maxM0;
+  metadata.ef_construction = storage.ef_construction;
+  metadata.mult            = storage.mult;
   metadata.maxlevel        = hierarchy.max_level();
   metadata.enterpoint_node =
     static_cast<int>(hierarchy.row_ids_by_level(hierarchy.row_ids_by_level.size() - 1));
   metadata.base_degree          = static_cast<size_t>(graph_degree_int);
   metadata.levels_bytes         = n_rows * sizeof(uint8_t);
   metadata.base_nodes_bytes     = n_rows * sizeof(IdxT);
-  metadata.base_link_row_bytes  = appr_algo->size_links_level0_;
+  metadata.base_link_row_bytes  = storage.size_links_level0;
   metadata.base_links_bytes     = n_rows * metadata.base_link_row_bytes;
-  metadata.upper_link_row_bytes = appr_algo->size_links_per_element_;
+  metadata.upper_link_row_bytes = storage.size_links_per_element;
   size_t next_upper_node_offset = 0;
   size_t next_upper_link_offset = 0;
   for (size_t pt_level = 1; pt_level < hierarchy.hist.size(); pt_level++) {
     auto start_idx    = hierarchy.offsets[pt_level - 1];
     auto row_count    = n_rows - start_idx;
-    auto layer_degree = hnsw_upper_layer_degree(row_count, appr_algo->M_);
+    auto layer_degree = hnsw_upper_layer_degree(row_count, storage.M);
     metadata.layers.push_back(
       {pt_level, row_count, layer_degree, next_upper_node_offset, next_upper_link_offset});
     next_upper_node_offset += row_count;
@@ -1223,7 +1541,31 @@ auto serialize_to_layered_hnswlib_from_disk(
   metadata.upper_nodes_bytes = metadata.upper_nodes_count * sizeof(IdxT);
   metadata.upper_links_bytes = next_upper_link_offset * metadata.upper_link_row_bytes;
 
-  const auto header = make_layered_hnsw_header<T>(metadata, index_.metric());
+  layered_hnsw_file_header header{};
+  std::strncpy(header.magic, layered_hnsw_magic, sizeof(header.magic) - 1);
+  header.version              = layered_hnsw_version;
+  header.construction_dtype   = static_cast<uint32_t>(dtype_code);
+  header.metric               = static_cast<uint32_t>(index_.metric);
+  header.num_layers           = static_cast<uint32_t>(metadata.layers.size());
+  header.n_rows               = metadata.n_rows;
+  header.dim                  = metadata.dim;
+  header.M                    = metadata.M;
+  header.maxM                 = metadata.maxM;
+  header.maxM0                = metadata.maxM0;
+  header.ef_construction      = metadata.ef_construction;
+  header.base_degree          = metadata.base_degree;
+  header.levels_bytes         = metadata.levels_bytes;
+  header.base_nodes_bytes     = metadata.base_nodes_bytes;
+  header.base_link_row_bytes  = metadata.base_link_row_bytes;
+  header.base_links_bytes     = metadata.base_links_bytes;
+  header.upper_nodes_count    = metadata.upper_nodes_count;
+  header.upper_nodes_bytes    = metadata.upper_nodes_bytes;
+  header.upper_link_row_bytes = metadata.upper_link_row_bytes;
+  header.upper_links_bytes    = metadata.upper_links_bytes;
+  header.mult                 = metadata.mult;
+  header.maxlevel             = metadata.maxlevel;
+  header.enterpoint_node      = metadata.enterpoint_node;
+
   std::vector<layered_hnsw_layer_descriptor> layer_descriptors(metadata.layers.size());
   for (size_t i = 0; i < metadata.layers.size(); ++i) {
     const auto& layer    = metadata.layers[i];
@@ -1269,12 +1611,15 @@ auto serialize_to_layered_hnswlib_from_disk(
 
   RAFT_LOG_INFO("Layered HNSW artifact: writing hnswlib-ready base topology section");
   const auto layer0_start_time = std::chrono::steady_clock::now();
-  write_layered_base_links_from_disk<T, CagraIndexT>(index_,
-                                                     artifact_fd,
-                                                     base_nodes_offset,
-                                                     base_links_offset,
-                                                     metadata.base_link_row_bytes,
-                                                     metadata.maxM0);
+  write_layered_base_links_from_disk(*index_.graph_fd,
+                                     *index_.mapping_fd,
+                                     index_.size,
+                                     index_.graph_degree,
+                                     artifact_fd,
+                                     base_nodes_offset,
+                                     base_links_offset,
+                                     metadata.base_link_row_bytes,
+                                     metadata.maxM0);
   const auto layer0_elapsed_ms = elapsed_ms_since(layer0_start_time);
   static_cast<void>(layer0_elapsed_ms);
   RAFT_LOG_INFO(
@@ -1287,95 +1632,99 @@ auto serialize_to_layered_hnswlib_from_disk(
   if (hierarchy.hist.size() > 1) {
     RAFT_LOG_INFO("Layered HNSW artifact: gathering promoted vectors");
     const auto gather_start_time = std::chrono::steady_clock::now();
-    auto host_query_set =
-      raft::make_host_matrix<T, int64_t>(static_cast<int64_t>(hierarchy.promoted_count()), dim);
+    const size_t row_bytes       = dim * elem_size;
+    auto host_query_set          = raft::make_host_matrix<uint8_t, int64_t>(
+      static_cast<int64_t>(hierarchy.promoted_count()), static_cast<int64_t>(row_bytes));
+    const auto* src_bytes                = static_cast<const uint8_t*>(dataset_data);
     [[maybe_unused]] const int nt_gather = hnsw_omp_threads_for_rows(n_rows);
 #pragma omp parallel for if (nt_gather > 1) num_threads(nt_gather)
     for (int64_t i = 0; i < static_cast<int64_t>(n_rows); i++) {
       if (hierarchy.levels(i) > 0) {
         const auto query_row = hierarchy.position_by_row_id(i) - hierarchy.hist[0];
-        auto* dst            = host_query_set.data_handle() + query_row * dim;
-        std::copy(&dataset(i, 0), &dataset(i, 0) + dim, dst);
+        auto* dst            = host_query_set.data_handle() + query_row * row_bytes;
+        std::memcpy(dst, src_bytes + static_cast<size_t>(i) * row_bytes, row_bytes);
       }
     }
     const auto gather_elapsed_ms = elapsed_ms_since(gather_start_time);
-    const auto gathered_bytes    = hierarchy.promoted_count() * dim * sizeof(T);
+    const auto gathered_bytes    = hierarchy.promoted_count() * row_bytes;
     RAFT_LOG_INFO(
       "Layered HNSW artifact: promoted vectors gathered in %ld ms (%.2f GiB copied, %.2f GiB/s)",
       gather_elapsed_ms,
       to_gib(gathered_bytes),
       throughput_gib_per_s(gathered_bytes, gather_elapsed_ms));
 
-    auto promoted_dataset = raft::make_host_matrix_view<const T, int64_t, raft::row_major>(
-      host_query_set.data_handle(), host_query_set.extent(0), host_query_set.extent(1));
     const auto upper_layers_start_time = std::chrono::steady_clock::now();
-    build_hnsw_upper_layer_graphs<T, IdxT>(
-      res,
-      promoted_dataset,
-      hierarchy,
-      appr_algo->M_,
-      index_.metric(),
-      [&](size_t pt_level, size_t start_idx, auto& host_neighbors) {
-        const auto& layer = metadata.layers[pt_level - 1];
-        RAFT_LOG_DEBUG("Layered HNSW artifact: writing upper layer level=%zu rows=%zu degree=%zu",
-                       layer.level,
-                       layer.row_count,
-                       layer.degree);
-        const auto layer_write_start_time = std::chrono::steady_clock::now();
-        const size_t target_batch_bytes   = 64 * 1024 * 1024;
-        const size_t row_bytes            = sizeof(IdxT) + metadata.upper_link_row_bytes;
-        const size_t batch_size =
-          std::min(layer.row_count, std::max<size_t>(1, target_batch_bytes / row_bytes));
-        std::vector<IdxT> node_buffer(batch_size);
-        std::vector<char> link_buffer(batch_size * metadata.upper_link_row_bytes);
-        for (size_t batch_start = 0; batch_start < layer.row_count; batch_start += batch_size) {
-          const auto current_batch_size = std::min(batch_size, layer.row_count - batch_start);
-          std::fill(link_buffer.begin(),
-                    link_buffer.begin() + current_batch_size * metadata.upper_link_row_bytes,
-                    0);
-          // Upper-layer rows stay in promoted (per-level) order for sequential writes. node_buffer
-          // records each node's original ID and neighbors are remapped to original IDs. The search
-          // node scatters each row into get_linklist(original_id, level) on load.
-          [[maybe_unused]] const int nt_layer = hnsw_omp_threads_for_rows(current_batch_size);
+    auto write_upper_layer             = [&](size_t pt_level,
+                                 size_t start_idx,
+                                 const raft::host_matrix<uint32_t, int64_t>& host_neighbors) {
+      const auto& layer = metadata.layers[pt_level - 1];
+      RAFT_LOG_DEBUG("Layered HNSW artifact: writing upper layer level=%zu rows=%zu degree=%zu",
+                     layer.level,
+                     layer.row_count,
+                     layer.degree);
+      const auto layer_write_start_time = std::chrono::steady_clock::now();
+      const size_t target_batch_bytes   = 64 * 1024 * 1024;
+      const size_t layer_row_bytes      = sizeof(IdxT) + metadata.upper_link_row_bytes;
+      const size_t batch_size =
+        std::min(layer.row_count, std::max<size_t>(1, target_batch_bytes / layer_row_bytes));
+      std::vector<IdxT> node_buffer(batch_size);
+      std::vector<char> link_buffer(batch_size * metadata.upper_link_row_bytes);
+      for (size_t batch_start = 0; batch_start < layer.row_count; batch_start += batch_size) {
+        const auto current_batch_size = std::min(batch_size, layer.row_count - batch_start);
+        std::fill(link_buffer.begin(),
+                  link_buffer.begin() + current_batch_size * metadata.upper_link_row_bytes,
+                  0);
+        // Upper-layer rows stay in promoted (per-level) order for sequential writes. node_buffer
+        // records each node's original ID and neighbors are remapped to original IDs. The search
+        // node scatters each row into get_linklist(original_id, level) on load.
+        [[maybe_unused]] const int nt_layer = hnsw_omp_threads_for_rows(current_batch_size);
 #pragma omp parallel for if (nt_layer > 1) num_threads(nt_layer)
-          for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size);
-               ++batch_idx) {
-            const auto row         = batch_start + static_cast<size_t>(batch_idx);
-            node_buffer[batch_idx] = static_cast<IdxT>(hierarchy.row_ids_by_level(start_idx + row));
-            auto* link_row         = link_buffer.data() + batch_idx * metadata.upper_link_row_bytes;
-            hnswlib::linklistsizeint list_count =
-              static_cast<hnswlib::linklistsizeint>(layer.degree);
-            std::memcpy(link_row, &list_count, sizeof(list_count));
-            auto* dst = reinterpret_cast<IdxT*>(link_row + sizeof(hnswlib::linklistsizeint));
-            if (layer.degree > 0) {
-              auto* src = host_neighbors.data_handle() + row * layer.degree;
-              for (size_t j = 0; j < layer.degree; ++j) {
-                dst[j] = static_cast<IdxT>(hierarchy.row_ids_by_level(src[j] + start_idx));
-              }
+        for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size);
+             ++batch_idx) {
+          const auto row         = batch_start + static_cast<size_t>(batch_idx);
+          node_buffer[batch_idx] = static_cast<IdxT>(hierarchy.row_ids_by_level(start_idx + row));
+          auto* link_row         = link_buffer.data() + batch_idx * metadata.upper_link_row_bytes;
+          hnswlib::linklistsizeint list_count = static_cast<hnswlib::linklistsizeint>(layer.degree);
+          std::memcpy(link_row, &list_count, sizeof(list_count));
+          auto* dst = reinterpret_cast<IdxT*>(link_row + sizeof(hnswlib::linklistsizeint));
+          if (layer.degree > 0) {
+            auto* src = host_neighbors.data_handle() + row * layer.degree;
+            for (size_t j = 0; j < layer.degree; ++j) {
+              dst[j] = static_cast<IdxT>(hierarchy.row_ids_by_level(src[j] + start_idx));
             }
           }
-          cuvs::util::write_large_file(
-            artifact_fd,
-            node_buffer.data(),
-            current_batch_size * sizeof(IdxT),
-            upper_nodes_offset + (layer.node_offset + batch_start) * sizeof(IdxT));
-          cuvs::util::write_large_file(
-            artifact_fd,
-            link_buffer.data(),
-            current_batch_size * metadata.upper_link_row_bytes,
-            upper_links_offset + (layer.link_offset + batch_start) * metadata.upper_link_row_bytes);
         }
-        const auto layer_bytes = layer.row_count * (sizeof(IdxT) + metadata.upper_link_row_bytes);
-        upper_graph_bytes_written += layer_bytes;
-        const auto layer_write_elapsed_ms = elapsed_ms_since(layer_write_start_time);
-        static_cast<void>(layer_write_elapsed_ms);
-        RAFT_LOG_INFO(
-          "Layered HNSW artifact: upper layer level=%zu written in %ld ms (%.2f GiB, %.2f GiB/s)",
-          layer.level,
-          layer_write_elapsed_ms,
-          to_gib(layer_bytes),
-          throughput_gib_per_s(layer_bytes, layer_write_elapsed_ms));
-      });
+        cuvs::util::write_large_file(
+          artifact_fd,
+          node_buffer.data(),
+          current_batch_size * sizeof(IdxT),
+          upper_nodes_offset + (layer.node_offset + batch_start) * sizeof(IdxT));
+        cuvs::util::write_large_file(
+          artifact_fd,
+          link_buffer.data(),
+          current_batch_size * metadata.upper_link_row_bytes,
+          upper_links_offset + (layer.link_offset + batch_start) * metadata.upper_link_row_bytes);
+      }
+      const auto layer_bytes = layer.row_count * (sizeof(IdxT) + metadata.upper_link_row_bytes);
+      upper_graph_bytes_written += layer_bytes;
+      const auto layer_write_elapsed_ms = elapsed_ms_since(layer_write_start_time);
+      static_cast<void>(layer_write_elapsed_ms);
+      RAFT_LOG_INFO(
+        "Layered HNSW artifact: upper layer level=%zu written in %ld ms (%.2f GiB, %.2f GiB/s)",
+        layer.level,
+        layer_write_elapsed_ms,
+        to_gib(layer_bytes),
+        throughput_gib_per_s(layer_bytes, layer_write_elapsed_ms));
+    };
+    build_hnsw_upper_layer_graphs_raw(res,
+                                      host_query_set.data_handle(),
+                                      dim,
+                                      elem_size,
+                                      hierarchy,
+                                      storage.M,
+                                      index_.metric,
+                                      compute_neighbors,
+                                      upper_layer_callback_ref<uint32_t>::from(write_upper_layer));
     const auto upper_layers_elapsed_ms = elapsed_ms_since(upper_layers_start_time);
     RAFT_LOG_INFO(
       "Layered HNSW artifact: upper layers generated and written in %ld ms (%.2f GiB, %.2f "
@@ -1396,19 +1745,43 @@ auto serialize_to_layered_hnswlib_from_disk(
   return artifact_file.string();
 }
 
-// Source-agnostic core that streams a CAGRA index into hnswlib format on disk.
-// The disk-backed and in-memory variants differ only in the `read_batch` callable,
-// which fills the provided host buffers (graph, dataset, labels) for a given row range.
-template <typename T, typename IdxT, typename ReadBatchFn>
-void serialize_to_hnswlib_batched(raft::resources const& res,
-                                  std::ostream& os_raw,
-                                  const cuvs::neighbors::hnsw::index_params& params,
-                                  int64_t n_rows,
-                                  int64_t dim,
-                                  int graph_degree_int,
-                                  cuvs::distance::DistanceType metric,
-                                  ReadBatchFn read_batch)
+template <typename T>
+auto serialize_to_layered_hnswlib_from_disk(
+  raft::resources const& res,
+  const cuvs::neighbors::hnsw::index_params& params,
+  const cagra_export_view<T>& index_,
+  raft::host_matrix_view<const T, int64_t, raft::row_major> dataset) -> std::string
 {
+  auto graph_degree_int = static_cast<int>(index_.graph_degree);
+  auto hnsw_index = std::make_unique<index_impl<T>>(index_.dim, index_.metric, params.hierarchy);
+  auto appr_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
+  auto storage = make_hnsw_storage_view(*appr_algo);
+  return serialize_to_layered_hnswlib_from_disk_raw(res,
+                                                    to_raw_export_view(index_),
+                                                    dataset.data_handle(),
+                                                    dataset.extent(0),
+                                                    dataset.extent(1),
+                                                    sizeof(T),
+                                                    layered_dtype_code<T>(),
+                                                    storage,
+                                                    &all_neighbors_graph_raw_adapter<T>);
+}
+
+CUVS_HNSW_NOINLINE inline void serialize_to_hnswlib_batched_raw(
+  raft::resources const& res,
+  std::ostream& os_raw,
+  const cuvs::neighbors::hnsw::index_params& params,
+  int64_t n_rows,
+  int64_t dim,
+  int graph_degree_int,
+  cuvs::distance::DistanceType metric,
+  size_t elem_size,
+  const hnsw_storage_view& storage,
+  all_neighbors_raw_fn compute_neighbors,
+  raw_batch_reader_ref read_batch)
+{
+  using IdxT = uint32_t;
   raft::common::nvtx::range<cuvs::common::nvtx::domain::cuvs> fun_scope("cagra::serialize");
 
   auto start_time = std::chrono::system_clock::now();
@@ -1423,8 +1796,8 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
                 static_cast<size_t>(dim),
                 static_cast<size_t>(graph_degree_int));
 
-  const size_t row_size_bytes =
-    graph_degree_int * sizeof(IdxT) + dim * sizeof(T) + sizeof(uint32_t);
+  const size_t data_row_bytes = static_cast<size_t>(dim) * elem_size;
+  const size_t row_size_bytes = graph_degree_int * sizeof(IdxT) + data_row_bytes + sizeof(uint32_t);
   const size_t target_batch_bytes = 64 * 1024 * 1024;
   const size_t batch_size         = std::max<size_t>(1, target_batch_bytes / row_size_bytes);
 
@@ -1432,31 +1805,18 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
                  batch_size,
                  (batch_size * row_size_bytes) / (1024.0 * 1024.0));
 
-  // Allocate buffers for batched reading
-  auto graph_buffer   = raft::make_host_matrix<IdxT, int64_t>(batch_size, graph_degree_int);
-  auto dataset_buffer = raft::make_host_matrix<T, int64_t>(batch_size, dim);
-  auto label_buffer   = raft::make_host_vector<uint32_t, int64_t>(batch_size);
+  auto graph_buffer = raft::make_host_matrix<IdxT, int64_t>(batch_size, graph_degree_int);
+  auto dataset_buffer =
+    raft::make_host_matrix<uint8_t, int64_t>(batch_size, static_cast<int64_t>(data_row_bytes));
+  auto label_buffer = raft::make_host_vector<uint32_t, int64_t>(batch_size);
 
-  RAFT_LOG_DEBUG("Allocated buffers: graph[%ld,%d], dataset[%ld,%ld], labels[%ld]",
-                 graph_buffer.extent(0),
-                 graph_degree_int,
-                 dataset_buffer.extent(0),
-                 dataset_buffer.extent(1),
-                 label_buffer.extent(0));
-
-  // initialize dummy HNSW index to retrieve constants
-  auto hnsw_index = std::make_unique<index_impl<T>>(dim, metric, params.hierarchy);
-
-  int odd_graph_degree = graph_degree_int % 2;
-  auto appr_algo       = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-    hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
-
+  int odd_graph_degree  = graph_degree_int % 2;
   bool create_hierarchy = params.hierarchy != HnswHierarchy::NONE;
 
   hnsw_level_plan hierarchy{res};
   if (create_hierarchy) {
     RAFT_LOG_INFO("Sort points by levels");
-    hierarchy = make_random_hnsw_level_plan(res, n_rows, *appr_algo, "Level ");
+    hierarchy = make_random_hnsw_level_plan_raw(res, n_rows, storage, "Level ");
   }
   const auto& hist               = hierarchy.hist;
   const auto& row_ids_by_level   = hierarchy.row_ids_by_level;
@@ -1464,78 +1824,56 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   const auto& levels             = hierarchy.levels;
   const auto& offsets            = hierarchy.offsets;
 
-  // set last point of the highest level as the entry point
-  appr_algo->enterpoint_node_ = create_hierarchy ? row_ids_by_level(row_ids_by_level.size() - 1)
-                                                 : static_cast<size_t>(n_rows / 2);
-  appr_algo->maxlevel_        = create_hierarchy ? hierarchy.max_level() : 1;
+  *storage.enterpoint_node = create_hierarchy ? row_ids_by_level(row_ids_by_level.size() - 1)
+                                              : static_cast<size_t>(n_rows / 2);
+  *storage.maxlevel        = create_hierarchy ? hierarchy.max_level() : 1;
 
-  // write header information
-  RAFT_LOG_DEBUG("Writing HNSW header: offsetLevel0=%zu, n_rows=%zu, size_data_per_element=%zu",
-                 appr_algo->offsetLevel0_,
-                 static_cast<size_t>(n_rows),
-                 appr_algo->size_data_per_element_);
-  RAFT_LOG_DEBUG("  maxlevel=%d, enterpoint=%d, maxM=%zu, maxM0=%zu, M=%zu",
-                 appr_algo->maxlevel_,
-                 appr_algo->enterpoint_node_,
-                 appr_algo->maxM_,
-                 appr_algo->maxM0_,
-                 appr_algo->M_);
+  size_t offset_level0         = storage.offset_level0;
+  size_t num_elements          = static_cast<size_t>(n_rows);
+  size_t size_data_per_element = storage.size_data_per_element;
+  size_t label_offset          = storage.label_offset;
+  size_t offset_data           = storage.offset_data;
+  int maxlevel                 = *storage.maxlevel;
+  int enterpoint_node          = static_cast<int>(*storage.enterpoint_node);
+  size_t maxM                  = storage.maxM;
+  size_t maxM0                 = storage.maxM0;
+  size_t M                     = storage.M;
+  double mult                  = storage.mult;
+  size_t ef_construction       = storage.ef_construction;
 
-  // offset_level_0
-  os.write(reinterpret_cast<char*>(&appr_algo->offsetLevel0_), sizeof(std::size_t));
-  // 8 max_element - override with n_rows
-  size_t num_elements = (size_t)n_rows;
+  os.write(reinterpret_cast<char*>(&offset_level0), sizeof(std::size_t));
   os.write(reinterpret_cast<char*>(&num_elements), sizeof(std::size_t));
-  // 16 curr_element_count - override with n_rows
   os.write(reinterpret_cast<char*>(&num_elements), sizeof(std::size_t));
-  // 24 size_data_per_element
-  os.write(reinterpret_cast<char*>(&appr_algo->size_data_per_element_), sizeof(std::size_t));
-  // 32 label_offset
-  os.write(reinterpret_cast<char*>(&appr_algo->label_offset_), sizeof(std::size_t));
-  // 40 offset_data
-  os.write(reinterpret_cast<char*>(&appr_algo->offsetData_), sizeof(std::size_t));
-  // 48 maxlevel
-  os.write(reinterpret_cast<char*>(&appr_algo->maxlevel_), sizeof(int));
-  // 52 enterpoint_node
-  os.write(reinterpret_cast<char*>(&appr_algo->enterpoint_node_), sizeof(int));
-  // 56 maxM
-  os.write(reinterpret_cast<char*>(&appr_algo->maxM_), sizeof(std::size_t));
-  // 64 maxM0
-  os.write(reinterpret_cast<char*>(&appr_algo->maxM0_), sizeof(std::size_t));
-  // 72 M
-  os.write(reinterpret_cast<char*>(&appr_algo->M_), sizeof(std::size_t));
-  // 80 mult
-  os.write(reinterpret_cast<char*>(&appr_algo->mult_), sizeof(double));
-  // 88 ef_construction
-  os.write(reinterpret_cast<char*>(&appr_algo->ef_construction_), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&size_data_per_element), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&label_offset), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&offset_data), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&maxlevel), sizeof(int));
+  os.write(reinterpret_cast<char*>(&enterpoint_node), sizeof(int));
+  os.write(reinterpret_cast<char*>(&maxM), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&maxM0), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&M), sizeof(std::size_t));
+  os.write(reinterpret_cast<char*>(&mult), sizeof(double));
+  os.write(reinterpret_cast<char*>(&ef_construction), sizeof(std::size_t));
 
-  // host queries
-  auto host_query_set =
-    raft::make_host_matrix<T, int64_t>(create_hierarchy ? n_rows - hist[0] : 0, dim);
+  auto host_query_set = raft::make_host_matrix<uint8_t, int64_t>(
+    create_hierarchy ? n_rows - hist[0] : 0, static_cast<int64_t>(data_row_bytes));
 
-  int64_t d_report_offset    = n_rows / 10;  // Report progress in 10% steps.
+  int64_t d_report_offset    = n_rows / 10;
   int64_t next_report_offset = d_report_offset;
   auto start_clock           = std::chrono::system_clock::now();
 
-  RAFT_EXPECTS(appr_algo->size_data_per_element_ ==
-                 dim * sizeof(T) + appr_algo->maxM0_ * sizeof(IdxT) + sizeof(int) + sizeof(size_t),
-               "Size data per element mismatch");
+  RAFT_EXPECTS(
+    size_data_per_element == data_row_bytes + maxM0 * sizeof(IdxT) + sizeof(int) + sizeof(size_t),
+    "Size data per element mismatch");
 
   RAFT_LOG_INFO("Writing base level");
   size_t bytes_written = 0;
   float GiB            = 1 << 30;
   IdxT zero            = 0;
-  RAFT_EXPECTS(appr_algo->size_data_per_element_ ==
-                 dim * sizeof(T) + appr_algo->maxM0_ * sizeof(IdxT) + sizeof(int) + sizeof(size_t),
-               "Size data per element mismatch");
 
   for (int64_t batch_start = 0; batch_start < n_rows; batch_start += batch_size) {
     const int64_t current_batch_size = std::min<int64_t>(batch_size, n_rows - batch_start);
 
-    RAFT_LOG_DEBUG("Reading batch: start=%ld, size=%ld (batch_size=%zu)",
-                   batch_start,
-                   current_batch_size,
-                   batch_size);
     read_batch(batch_start,
                current_batch_size,
                graph_buffer.view(),
@@ -1545,8 +1883,6 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
     for (int64_t batch_idx = 0; batch_idx < current_batch_size; batch_idx++) {
       const int64_t i = batch_start + batch_idx;
 
-      // Variable-degree graphs pad unused neighbor slots with kInvalidNeighbor; the per-node
-      // hnswlib link-list size is the number of valid neighbors before the first sentinel.
       const IdxT* graph_row = &graph_buffer(batch_idx, 0);
       int actual_degree_int = graph_degree_int;
       for (int gj = 0; gj < graph_degree_int; gj++) {
@@ -1559,27 +1895,24 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
       os.write(reinterpret_cast<const char*>(graph_row), sizeof(IdxT) * graph_degree_int);
 
       if (odd_graph_degree) {
-        RAFT_EXPECTS(odd_graph_degree == static_cast<int>(appr_algo->maxM0_) - graph_degree_int,
+        RAFT_EXPECTS(odd_graph_degree == static_cast<int>(maxM0) - graph_degree_int,
                      "Odd graph degree mismatch");
         os.write(reinterpret_cast<char*>(&zero), sizeof(IdxT));
       }
 
-      const T* data_row = &dataset_buffer(batch_idx, 0);
-      os.write(reinterpret_cast<const char*>(data_row), sizeof(T) * dim);
+      const uint8_t* data_row = &dataset_buffer(batch_idx, 0);
+      os.write(reinterpret_cast<const char*>(data_row), data_row_bytes);
 
       if (create_hierarchy && levels(i) > 0) {
-        // position in query: position_by_row_id[i]-hist[0]
-        std::copy(data_row, data_row + dim, &host_query_set(position_by_row_id(i) - hist[0], 0));
+        std::memcpy(&host_query_set(position_by_row_id(i) - hist[0], 0), data_row, data_row_bytes);
       }
 
-      // assign original label
       auto label = static_cast<size_t>(label_buffer(batch_idx));
       os.write(reinterpret_cast<char*>(&label), sizeof(std::size_t));
 
-      bytes_written += appr_algo->size_data_per_element_;
+      bytes_written += size_data_per_element;
 
       const auto end_clock = std::chrono::system_clock::now();
-      // if (!os.good()) { RAFT_FAIL("Error writing HNSW file, row %zu", i); }
       if (i > next_report_offset) {
         next_report_offset += d_report_offset;
         const auto time =
@@ -1604,23 +1937,23 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
 
   RAFT_LOG_DEBUG("Completed writing %ld base level rows", n_rows);
 
-  // trigger knn builds for all levels
   std::vector<raft::host_matrix<IdxT, int64_t>> host_neighbors;
   if (create_hierarchy) {
     for (size_t pt_level = 1; pt_level < hist.size(); pt_level++) {
       auto num_pts       = n_rows - offsets[pt_level - 1];
-      auto neighbor_size = num_pts > appr_algo->M_ ? appr_algo->M_ : num_pts - 1;
+      auto neighbor_size = num_pts > M ? M : num_pts - 1;
       host_neighbors.emplace_back(raft::make_host_matrix<IdxT, int64_t>(num_pts, neighbor_size));
     }
     for (size_t pt_level = 1; pt_level < hist.size(); pt_level++) {
       RAFT_LOG_INFO("Compute hierarchy neighbors level %zu", pt_level);
-      auto removed_rows = offsets[pt_level - 1] - offsets[0];
-      raft::host_matrix_view<T, int64_t, raft::row_major> sub_query_view(
-        host_query_set.data_handle() + removed_rows * dim,
-        host_query_set.extent(0) - removed_rows,
-        dim);
+      auto removed_rows  = offsets[pt_level - 1] - offsets[0];
       auto neighbor_view = host_neighbors[pt_level - 1].view();
-      all_neighbors_graph(res, raft::make_const_mdspan(sub_query_view), neighbor_view, metric);
+      compute_neighbors(res,
+                        host_query_set.data_handle() + removed_rows * data_row_bytes,
+                        host_query_set.extent(0) - removed_rows,
+                        dim,
+                        neighbor_view,
+                        metric);
     }
   }
 
@@ -1634,7 +1967,7 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   for (int64_t i = 0; i < n_rows; i++) {
     size_t cur_level = create_hierarchy ? levels(i) : 0;
     unsigned int linkListSize =
-      create_hierarchy && cur_level > 0 ? appr_algo->size_links_per_element_ * cur_level : 0;
+      create_hierarchy && cur_level > 0 ? storage.size_links_per_element * cur_level : 0;
     os.write(reinterpret_cast<char*>(&linkListSize), sizeof(int));
     bytes_written += sizeof(int);
     if (linkListSize) {
@@ -1649,12 +1982,12 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
           const IdxT converted = row_ids_by_level(neighbors[j] + offsets[pt_level - 1]);
           os.write(reinterpret_cast<const char*>(&converted), sizeof(IdxT));
         }
-        auto remainder = appr_algo->M_ - neighbor_view.extent(1);
+        auto remainder = M - neighbor_view.extent(1);
         for (size_t j = 0; j < remainder; j++) {
           os.write(reinterpret_cast<char*>(&zero), sizeof(IdxT));
         }
         bytes_written += (neighbor_view.extent(1) + remainder) * sizeof(IdxT) + sizeof(int);
-        RAFT_EXPECTS(appr_algo->size_links_per_element_ ==
+        RAFT_EXPECTS(storage.size_links_per_element ==
                        (neighbor_view.extent(1) + remainder) * sizeof(IdxT) + sizeof(int),
                      "Size links per element mismatch");
       }
@@ -1681,7 +2014,6 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
     }
   }
 
-  // Flush buffered output and check data was written
   os.flush();
   os_raw.flush();
   auto final_pos = os_raw.tellp();
@@ -1694,28 +2026,26 @@ void serialize_to_hnswlib_batched(raft::resources const& res,
   RAFT_LOG_INFO("HNSW serialization complete in %ld ms", elapsed_time);
 }
 
-// Serialize a disk-backed CAGRA index into hnswlib format by reading graph/dataset/label
-// rows directly from the backing files via pread.
-template <typename CagraIndexT>
-  requires is_cagra_hnsw_export_index_v<typename CagraIndexT::value_type, CagraIndexT>
-void serialize_to_hnswlib_from_disk(raft::resources const& res,
-                                    std::ostream& os_raw,
-                                    const cuvs::neighbors::hnsw::index_params& params,
-                                    CagraIndexT const& index_)
+CUVS_HNSW_NOINLINE inline void serialize_to_hnswlib_from_disk_raw(
+  raft::resources const& res,
+  std::ostream& os_raw,
+  const cuvs::neighbors::hnsw::index_params& params,
+  const cagra_export_view_raw& index_,
+  size_t elem_size,
+  const hnsw_storage_view& storage,
+  all_neighbors_raw_fn compute_neighbors)
 {
-  using T    = typename CagraIndexT::value_type;
-  using IdxT = typename CagraIndexT::index_type;
-  RAFT_EXPECTS(index_.dataset_fd().has_value() && index_.graph_fd().has_value(),
+  using IdxT = uint32_t;
+  RAFT_EXPECTS(index_.dataset_fd->has_value() && index_.graph_fd->has_value(),
                "Function only implements serialization from disk.");
 
-  auto n_rows           = static_cast<int64_t>(index_.size());
-  auto dim              = static_cast<int64_t>(index_.dim());
-  auto graph_degree_int = static_cast<int>(index_.graph_degree());
+  auto n_rows           = index_.size;
+  auto dim              = index_.dim;
+  auto graph_degree_int = static_cast<int>(index_.graph_degree);
 
-  // Get file descriptors from index
-  const auto& graph_fd_opt   = index_.graph_fd();
-  const auto& dataset_fd_opt = index_.dataset_fd();
-  const auto& mapping_fd_opt = index_.mapping_fd();
+  const auto& graph_fd_opt   = *index_.graph_fd;
+  const auto& dataset_fd_opt = *index_.dataset_fd;
+  const auto& mapping_fd_opt = *index_.mapping_fd;
 
   RAFT_EXPECTS(graph_fd_opt.has_value() && graph_fd_opt->is_valid(),
                "Graph file descriptor is not available");
@@ -1724,7 +2054,6 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
   RAFT_EXPECTS(mapping_fd_opt.has_value() && mapping_fd_opt->is_valid(),
                "Mapping file descriptor is not available");
 
-  // Get file paths from file descriptors
   std::string graph_path   = graph_fd_opt->get_path();
   std::string dataset_path = dataset_fd_opt->get_path();
   std::string mapping_path = mapping_fd_opt->get_path();
@@ -1733,14 +2062,10 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
   RAFT_EXPECTS(!dataset_path.empty(), "Unable to get path from dataset file descriptor");
   RAFT_EXPECTS(!mapping_path.empty(), "Unable to get path from mapping file descriptor");
 
-  // Open kvikio handles for the disk-backed artifacts. Reads here target host buffers (the hnswlib
-  // layout is assembled on the CPU), so kvikio uses its POSIX + threadpool backend, with O_DIRECT
-  // when available; it handles any alignment internally.
   kvikio::FileHandle graph_kv(graph_path, "r");
   kvikio::FileHandle dataset_kv(dataset_path, "r");
   kvikio::FileHandle label_kv(mapping_path, "r");
 
-  // Read headers from files to get dimensions
   size_t graph_header_size = 0;
   size_t graph_n_rows      = 0;
   size_t graph_n_cols      = 0;
@@ -1755,10 +2080,6 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
 
     graph_n_rows = header.shape[0];
     graph_n_cols = header.shape[1];
-    RAFT_LOG_DEBUG("Graph file: %zu x %zu, header size: %zu bytes",
-                   graph_n_rows,
-                   graph_n_cols,
-                   graph_header_size);
   }
 
   size_t dataset_header_size = 0;
@@ -1776,10 +2097,6 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
 
     dataset_n_rows = header.shape[0];
     dataset_n_cols = header.shape[1];
-    RAFT_LOG_DEBUG("Dataset file: %zu x %zu, header size: %zu bytes",
-                   dataset_n_rows,
-                   dataset_n_cols,
-                   dataset_header_size);
   }
 
   size_t label_header_size = 0;
@@ -1795,11 +2112,8 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
                  header.shape.size());
 
     label_n_elements = header.shape[0];
-    RAFT_LOG_DEBUG(
-      "Mapping file: %zu elements, header size: %zu bytes", label_n_elements, label_header_size);
   }
 
-  // Verify consistency
   RAFT_EXPECTS(graph_n_rows == static_cast<size_t>(n_rows),
                "Graph rows (%zu) != index size (%zu)",
                graph_n_rows,
@@ -1821,37 +2135,31 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
                dataset_n_cols,
                static_cast<size_t>(dim));
 
-  // Disk-specific batch reader: pread graph/dataset/label rows into the host buffers.
   auto read_batch = [&](int64_t start_row,
                         int64_t rows_to_read,
                         raft::host_matrix_view<IdxT, int64_t, raft::row_major> graph_buf,
-                        raft::host_matrix_view<T, int64_t, raft::row_major> dataset_buf,
+                        raft::host_matrix_view<uint8_t, int64_t, raft::row_major> dataset_buf,
                         raft::host_vector_view<uint32_t, int64_t> label_buf) {
     RAFT_EXPECTS(start_row >= 0 && rows_to_read >= 0,
                  "Batch start row and row count must be non-negative");
     const size_t row          = static_cast<size_t>(start_row);
     const size_t rows         = static_cast<size_t>(rows_to_read);
     const size_t graph_degree = static_cast<size_t>(graph_degree_int);
-    const size_t dim_size     = static_cast<size_t>(dim);
+    const size_t dim_bytes    = static_cast<size_t>(dim) * elem_size;
 
     const size_t graph_bytes   = rows * graph_degree * sizeof(IdxT);
-    const size_t dataset_bytes = rows * dim_size * sizeof(T);
+    const size_t dataset_bytes = rows * dim_bytes;
     const size_t label_bytes   = rows * sizeof(uint32_t);
 
     const size_t graph_offset   = graph_header_size + row * graph_degree * sizeof(IdxT);
-    const size_t dataset_offset = dataset_header_size + row * dim_size * sizeof(T);
+    const size_t dataset_offset = dataset_header_size + row * dim_bytes;
     const size_t label_offset   = label_header_size + row * sizeof(uint32_t);
 
-    RAFT_LOG_DEBUG("Reading batch: row=%ld, rows=%ld", start_row, rows_to_read);
-
-    // Issue the three reads concurrently through kvikio (its threadpool parallelizes each), then
-    // wait for all to complete.
     auto graph_future = graph_kv.pread(graph_buf.data_handle(), graph_bytes, graph_offset);
     auto dataset_future =
       dataset_kv.pread(dataset_buf.data_handle(), dataset_bytes, dataset_offset);
     auto label_future = label_kv.pread(label_buf.data_handle(), label_bytes, label_offset);
 
-    // Drain all three futures before propagating any failure.
     std::exception_ptr read_error;
     auto drain = [&read_error](auto& fut) -> size_t {
       try {
@@ -1882,63 +2190,85 @@ void serialize_to_hnswlib_from_disk(raft::resources const& res,
                  label_read);
   };
 
-  serialize_to_hnswlib_batched<T, IdxT>(
-    res, os_raw, params, n_rows, dim, graph_degree_int, index_.metric(), read_batch);
+  serialize_to_hnswlib_batched_raw(res,
+                                   os_raw,
+                                   params,
+                                   n_rows,
+                                   dim,
+                                   graph_degree_int,
+                                   index_.metric,
+                                   elem_size,
+                                   storage,
+                                   compute_neighbors,
+                                   raw_batch_reader_ref::from(read_batch));
 }
 
-// Serialize an in-memory CAGRA index into hnswlib format on disk, copying graph/dataset
-// rows from the in-memory (device or host) structures batch by batch. This avoids
-// materializing the full HNSW index in host memory.
-template <typename CagraIndexT>
-  requires is_cagra_hnsw_export_index_v<typename CagraIndexT::value_type, CagraIndexT>
-void serialize_to_hnswlib_from_inmem(
+template <typename T>
+void serialize_to_hnswlib_from_disk(raft::resources const& res,
+                                    std::ostream& os_raw,
+                                    const cuvs::neighbors::hnsw::index_params& params,
+                                    cagra_export_view<T> const& index_)
+{
+  auto graph_degree_int = static_cast<int>(index_.graph_degree);
+  auto hnsw_index = std::make_unique<index_impl<T>>(index_.dim, index_.metric, params.hierarchy);
+  auto appr_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
+  auto storage = make_hnsw_storage_view(*appr_algo);
+  serialize_to_hnswlib_from_disk_raw(res,
+                                     os_raw,
+                                     params,
+                                     to_raw_export_view(index_),
+                                     sizeof(T),
+                                     storage,
+                                     &all_neighbors_graph_raw_adapter<T>);
+}
+
+CUVS_HNSW_NOINLINE inline void serialize_to_hnswlib_from_inmem_raw(
   raft::resources const& res,
   std::ostream& os_raw,
   const cuvs::neighbors::hnsw::index_params& params,
-  CagraIndexT const& index_,
-  std::optional<
-    raft::host_matrix_view<const typename CagraIndexT::value_type, int64_t, raft::row_major>>
-    dataset)
+  const cagra_export_view_raw& index_,
+  const void* host_dataset_data,
+  int64_t host_dataset_rows,
+  int64_t host_dataset_cols,
+  size_t elem_size,
+  const hnsw_storage_view& storage,
+  all_neighbors_raw_fn compute_neighbors)
 {
-  using T     = typename CagraIndexT::value_type;
-  using IdxT  = typename CagraIndexT::index_type;
+  using IdxT  = uint32_t;
   auto stream = raft::resource::get_cuda_stream(res);
   [[maybe_unused]] auto num_threads =
     params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
 
-  // Resolve dataset source (host view if provided, else the CAGRA device dataset).
-  const T* source_dataset = nullptr;
+  const uint8_t* source_dataset = nullptr;
   int64_t n_rows, dim, source_stride;
   bool device_dataset;
-  if (dataset.has_value()) {
-    n_rows         = dataset->extent(0);
-    dim            = dataset->extent(1);
+  if (host_dataset_data != nullptr) {
+    n_rows         = host_dataset_rows;
+    dim            = host_dataset_cols;
     device_dataset = false;
-    source_dataset = dataset->data_handle();
+    source_dataset = static_cast<const uint8_t*>(host_dataset_data);
     source_stride  = dim;
-  } else if constexpr (is_host_cagra_hnsw_export_index_v<T, CagraIndexT>) {
+  } else if (index_.is_host_index) {
     RAFT_FAIL("serialize_to_hnswlib_from_inmem requires dataset for host CAGRA index");
-  } else if (auto dataset_view = index_.dataset();
-             dataset_view.data_const_view().data_handle() != nullptr) {
-    n_rows         = dataset_view.n_rows();
-    dim            = dataset_view.dim();
+  } else if (index_.device_dataset_data != nullptr) {
+    n_rows         = index_.device_dataset_rows;
+    dim            = index_.device_dataset_dim;
     device_dataset = true;
-    source_dataset = dataset_view.data_const_view().data_handle();
-    source_stride  = dataset_view.data_const_view().stride(0);
+    source_dataset = static_cast<const uint8_t*>(index_.device_dataset_data);
+    source_stride  = index_.device_dataset_stride;
   } else {
     RAFT_FAIL("serialize_to_hnswlib_from_inmem: No dataset provided");
   }
 
-  // Resolve graph source and determine whether it is host-accessible.
-  auto graph_view            = index_.graph();
-  const int64_t degree       = graph_view.extent(1);
+  const int64_t degree       = index_.graph_cols;
   const int graph_degree_int = static_cast<int>(degree);
-  RAFT_EXPECTS(graph_view.extent(0) == n_rows,
+  RAFT_EXPECTS(index_.graph_rows == n_rows,
                "Graph rows (%zu) != dataset rows (%zu)",
-               static_cast<size_t>(graph_view.extent(0)),
+               static_cast<size_t>(index_.graph_rows),
                static_cast<size_t>(n_rows));
 
-  const IdxT* graph_ptr = graph_view.data_handle();
+  const IdxT* graph_ptr = index_.graph_data;
   cudaPointerAttributes attr;
   RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, graph_ptr));
   bool graph_host_accessible = false;
@@ -1949,12 +2279,13 @@ void serialize_to_hnswlib_from_inmem(
     graph_host_accessible = true;
   }
 
-  // In-memory batch reader: copy graph/dataset rows into the host buffers and assign
-  // identity labels (in-memory CAGRA uses a 1:1 labeling, there is no mapping file).
+  const size_t dim_bytes    = static_cast<size_t>(dim) * elem_size;
+  const size_t stride_bytes = static_cast<size_t>(source_stride) * elem_size;
+
   auto read_batch = [&](int64_t start_row,
                         int64_t rows_to_read,
                         raft::host_matrix_view<IdxT, int64_t, raft::row_major> graph_buf,
-                        raft::host_matrix_view<T, int64_t, raft::row_major> dataset_buf,
+                        raft::host_matrix_view<uint8_t, int64_t, raft::row_major> dataset_buf,
                         raft::host_vector_view<uint32_t, int64_t> label_buf) {
     // graph rows
     [[maybe_unused]] const int nt_batch =
@@ -1977,141 +2308,119 @@ void serialize_to_hnswlib_from_inmem(
       raft::resource::sync_stream(res);
     }
 
-    // dataset rows (drop any device-side row padding via the source stride)
     if (!device_dataset) {
 #pragma omp parallel for if (nt_batch > 1) num_threads(nt_batch)
       for (int64_t r = 0; r < rows_to_read; r++) {
-        std::copy(source_dataset + (start_row + r) * source_stride,
-                  source_dataset + (start_row + r) * source_stride + dim,
-                  &dataset_buf(r, 0));
+        std::memcpy(&dataset_buf(r, 0),
+                    source_dataset + static_cast<size_t>(start_row + r) * stride_bytes,
+                    dim_bytes);
       }
     } else {
       raft::copy_matrix(dataset_buf.data_handle(),
-                        dim,
-                        source_dataset + start_row * source_stride,
-                        source_stride,
-                        dim,
+                        dim_bytes,
+                        source_dataset + static_cast<size_t>(start_row) * stride_bytes,
+                        stride_bytes,
+                        dim_bytes,
                         rows_to_read,
                         stream);
       raft::resource::sync_stream(res);
     }
 
-    // identity labels
     std::iota(label_buf.data_handle(),
               label_buf.data_handle() + rows_to_read,
               static_cast<uint32_t>(start_row));
   };
 
-  serialize_to_hnswlib_batched<T, IdxT>(
-    res, os_raw, params, n_rows, dim, graph_degree_int, index_.metric(), read_batch);
+  serialize_to_hnswlib_batched_raw(res,
+                                   os_raw,
+                                   params,
+                                   n_rows,
+                                   dim,
+                                   graph_degree_int,
+                                   index_.metric,
+                                   elem_size,
+                                   storage,
+                                   compute_neighbors,
+                                   raw_batch_reader_ref::from(read_batch));
 }
 
-template <typename T, HnswHierarchy hierarchy, typename CagraIndexT>
-std::enable_if_t<hierarchy == HnswHierarchy::GPU && is_cagra_hnsw_export_index_v<T, CagraIndexT>,
-                 std::unique_ptr<index<T>>>
-from_cagra(raft::resources const& res,
-           const index_params& params,
-           CagraIndexT const& cagra_index,
-           std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
+template <typename T>
+void serialize_to_hnswlib_from_inmem(
+  raft::resources const& res,
+  std::ostream& os_raw,
+  const cuvs::neighbors::hnsw::index_params& params,
+  cagra_export_view<T> const& index_,
+  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
 {
-  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::from_cagra<GPU>");
+  int64_t dim = dataset.has_value() ? dataset->extent(1) : index_.device_dataset_dim;
+  if (dim == 0) { dim = index_.dim; }
+  auto graph_degree_int = static_cast<int>(index_.graph_cols);
+  auto hnsw_index       = std::make_unique<index_impl<T>>(dim, index_.metric, params.hierarchy);
+  auto appr_algo        = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    hnsw_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
+  auto storage = make_hnsw_storage_view(*appr_algo);
+  serialize_to_hnswlib_from_inmem_raw(res,
+                                      os_raw,
+                                      params,
+                                      to_raw_export_view(index_),
+                                      dataset ? dataset->data_handle() : nullptr,
+                                      dataset ? dataset->extent(0) : 0,
+                                      dataset ? dataset->extent(1) : 0,
+                                      sizeof(T),
+                                      storage,
+                                      &all_neighbors_graph_raw_adapter<T>);
+}
+
+CUVS_HNSW_NOINLINE inline void populate_from_cagra_gpu_raw(raft::resources const& res,
+                                                           const index_params& params,
+                                                           const cagra_export_view_raw& cagra_index,
+                                                           const void* source_dataset_void,
+                                                           int64_t n_rows,
+                                                           int64_t dim,
+                                                           int64_t source_stride,
+                                                           bool device_copy,
+                                                           size_t elem_size,
+                                                           const hnsw_storage_view& storage,
+                                                           all_neighbors_raw_fn compute_neighbors)
+{
   auto num_threads =
     params.num_threads == 0 ? cuvs::core::omp::get_max_threads() : params.num_threads;
+  auto& levels              = *storage.element_levels;
+  const size_t stride_bytes = static_cast<size_t>(source_stride) * elem_size;
+  const size_t dim_bytes    = static_cast<size_t>(dim) * elem_size;
+  const auto* source_bytes  = static_cast<const uint8_t*>(source_dataset_void);
 
-  /* Note: NNSW data layout
-
-  offsetLevel0_      = seems to always be 0, and it would break things otherwise
-  size_links_level0_ = maxM0_ * sizeof(tableint) + sizeof(linklistsizeint);
-  offsetData_        = size_links_level0_;
-  label_offset_      = size_links_level0_ + data_size_;
-
-  get_linklist0(i)       = data_level0_memory_ + i * size_data_per_element_ + offsetLevel0_
-  getDataByInternalId(i) = data_level0_memory_ + i * size_data_per_element_ + offsetData_
-  getExternalLabeLp(i)   = data_level0_memory_ + i * size_data_per_element_ + label_offset_
-
-  Hence the layout:
-      2M x uint32_t  +   1 x uint32_t        dim x T    1 x size_t
-     [linked list + linked list sizes]        [data]     [label]
-  */
-
-  const T* source_dataset = nullptr;
-  int64_t n_rows, dim, source_stride;
-  bool device_copy;
-  if (dataset.has_value()) {
-    n_rows         = dataset->extent(0);
-    dim            = dataset->extent(1);
-    device_copy    = false;
-    source_dataset = dataset->data_handle();
-    source_stride  = dim;
-  } else if constexpr (is_host_cagra_hnsw_export_index_v<T, CagraIndexT>) {
-    RAFT_FAIL("hnsw::from_cagra<GPU> requires dataset for host CAGRA index");
-  } else if (auto dataset_view = cagra_index.dataset();
-             dataset_view.data_const_view().data_handle() != nullptr) {
-    n_rows         = dataset_view.n_rows();
-    dim            = dataset_view.dim();
-    device_copy    = true;
-    source_dataset = dataset_view.data_const_view().data_handle();
-    source_stride  = dataset_view.data_const_view().stride(0);
-  } else {
-    RAFT_FAIL("hnsw::from_cagra<GPU>: No dataset provided");
-  }
-
-  // initialize HNSW index
-  auto hnsw_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric(), hierarchy);
-  auto appr_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-    hnsw_index->get_space(),
-    n_rows,
-    (cagra_index.graph().extent(1) + 1) / 2,
-    params.ef_construction);
-  appr_algo->cur_element_count = n_rows;
-
-  // Initialize linked lists
-  auto& levels = appr_algo->element_levels_;
   {
     common::nvtx::range<common::nvtx::domain::cuvs> block_scope(
       "parallel::initialize_data<%s>(%d threads)", device_copy ? "device" : "host", num_threads);
-    /* Note: batching
-
-    If the dataset is on the device, we want to copy it to HNSW in parallel to the rest of the
-    initialization loop. Ideally, we could use cudaMemcpy2DAsync to do this, but this call is very
-    likely to sync with the CPU, because normally the allocated host memory is paged. To avoid this,
-    we use double-buffering and copy data in small batches via pinned memory. Hence, the cuda
-    device-to-host copy is completely overlapped with the host loop.
-
-    The batching is completely disabled if the source dataset is on the host.
-    */
     const int64_t max_batch_size =
       device_copy
-        ? std::max<int64_t>(1,
-                            std::min<int64_t>(n_rows,
-                                              raft::div_rounding_up_safe<int64_t>(
-                                                64 * 1024 * 1024, source_stride * sizeof(T))))
+        ? std::max<int64_t>(
+            1,
+            std::min<int64_t>(n_rows,
+                              raft::div_rounding_up_safe<int64_t>(64 * 1024 * 1024, stride_bytes)))
         : n_rows;
-    auto n_batches = raft::div_rounding_up_safe<int64_t>(n_rows, max_batch_size);
-    T* bufs[2]     = {nullptr, nullptr};
-    std::optional<raft::pinned_matrix<T, int64_t>> bufs_storage = std::nullopt;
+    auto n_batches   = raft::div_rounding_up_safe<int64_t>(n_rows, max_batch_size);
+    uint8_t* bufs[2] = {nullptr, nullptr};
+    std::optional<raft::pinned_matrix<uint8_t, int64_t>> bufs_storage = std::nullopt;
     if (device_copy) {
       const int64_t n_bufs = n_batches > 1 ? 2 : 1;
-      bufs_storage.emplace(std::move(
-        raft::make_pinned_matrix<T, int64_t>(res, max_batch_size * n_bufs, source_stride)));
+      bufs_storage.emplace(std::move(raft::make_pinned_matrix<uint8_t, int64_t>(
+        res, max_batch_size * n_bufs, static_cast<int64_t>(stride_bytes))));
       bufs[0] = bufs_storage->data_handle();
-      bufs[1] = n_bufs > 1 ? bufs[0] + max_batch_size * source_stride : bufs[0];
+      bufs[1] = n_bufs > 1 ? bufs[0] + max_batch_size * stride_bytes : bufs[0];
     }
     for (int64_t batch_i = -1; batch_i < n_batches; batch_i++) {
       if (device_copy) {
-        if (batch_i >= 0) {
-          // Sync previous batch load
-          raft::resource::sync_stream(res);
-        }
+        if (batch_i >= 0) { raft::resource::sync_stream(res); }
         auto next_batch_i = batch_i + 1;
         if (next_batch_i < n_batches) {
           auto offset     = next_batch_i * max_batch_size;
           auto batch_size = std::min(max_batch_size, n_rows - offset);
-          raft::copy(
-            res,
-            raft::make_host_vector_view(bufs[next_batch_i % 2], batch_size * source_stride),
-            raft::make_device_vector_view(source_dataset + offset * source_stride,
-                                          batch_size * source_stride));
+          raft::copy(res,
+                     raft::make_host_vector_view(bufs[next_batch_i % 2], batch_size * stride_bytes),
+                     raft::make_device_vector_view(source_bytes + offset * stride_bytes,
+                                                   batch_size * stride_bytes));
         }
       }
       if (batch_i < 0) { continue; }
@@ -2120,29 +2429,23 @@ from_cagra(raft::resources const& res,
       [[maybe_unused]] const int nt_b = hnsw_omp_threads_for_rows(i1 - i0, params.num_threads);
 #pragma omp parallel for if (nt_b > 1) num_threads(nt_b)
       for (int64_t i = i0; i < i1; i++) {
-        // clear the storage (TODO: it's not clear if this is necessary)
-        memset(appr_algo->get_linklist0(i), 0, appr_algo->size_links_level0_);
-        // copy the data section
-        auto* source_ptr = device_copy ? bufs[batch_i % 2] + (i - i0) * source_stride
-                                       : source_dataset + i * source_stride;
-        memcpy(appr_algo->getDataByInternalId(i), source_ptr, appr_algo->data_size_);
-        // As we build the index from scratch, we assign labels 1-1 in data order
-        *appr_algo->getExternalLabeLp(i) = static_cast<hnswlib::labeltype>(i);
-        int32_t curlevel                 = appr_algo->getRandomLevel(appr_algo->mult_);
-        levels[i]                        = curlevel;
+        memset(storage.get_linklist0(i), 0, storage.size_links_level0);
+        const auto* source_ptr = device_copy ? bufs[batch_i % 2] + (i - i0) * stride_bytes
+                                             : source_bytes + i * stride_bytes;
+        memcpy(storage.get_data_by_internal_id(i), source_ptr, storage.data_size);
+        *storage.get_external_label_ptr(i) = static_cast<hnswlib::labeltype>(i);
+        int32_t curlevel = storage.get_random_level(storage.rng_ctx, storage.mult);
+        levels[i]        = curlevel;
         if (curlevel) {
-          appr_algo->linkLists_[i] =
-            (char*)malloc(appr_algo->size_links_per_element_ * curlevel + 1);
-          if (appr_algo->linkLists_[i] == nullptr)
+          storage.link_lists[i] = (char*)malloc(storage.size_links_per_element * curlevel + 1);
+          if (storage.link_lists[i] == nullptr)
             throw std::runtime_error("Not enough memory: addPoint failed to allocate linklist");
-          memset(appr_algo->linkLists_[i], 0, appr_algo->size_links_per_element_ * curlevel + 1);
+          memset(storage.link_lists[i], 0, storage.size_links_per_element * curlevel + 1);
         }
       }
     }
   }
 
-  // sort the points by levels
-  // build histogram
   std::vector<size_t> hist;
   std::vector<size_t> order(n_rows);
   for (int64_t i = 0; i < n_rows; i++) {
@@ -2152,43 +2455,32 @@ from_cagra(raft::resources const& res,
     hist[pt_level]++;
   }
 
-  // accumulate
   std::vector<size_t> offsets(hist.size() + 1, 0);
   for (size_t i = 0; i < hist.size() - 1; i++) {
     offsets[i + 1] = offsets[i] + hist[i];
   }
 
-  // bucket sort
   for (int64_t i = 0; i < n_rows; i++) {
     auto pt_level              = levels[i];
     order[offsets[pt_level]++] = i;
   }
 
-  // set last point of the highest level as the entry point
-  appr_algo->enterpoint_node_ = order.back();
-  appr_algo->maxlevel_        = hist.size() - 1;
+  *storage.enterpoint_node = order.back();
+  *storage.maxlevel        = hist.size() - 1;
 
-  // iterate over the points in the descending order of their levels
   for (size_t pt_level = hist.size() - 1; pt_level >= 1; pt_level--) {
     common::nvtx::range<common::nvtx::domain::cuvs> level_scope("level %zu", pt_level);
     auto start_idx = offsets[pt_level - 1];
     auto end_idx   = offsets[hist.size() - 1];
     auto num_pts   = end_idx - start_idx;
-    if (num_pts <= 1) {
-      // this means only 1 point in the level
-      continue;
-    }
+    if (num_pts <= 1) { continue; }
 
-    // Final per-layer degree (capped at the upper-layer limit maxM_ == M_) and the
-    // denser intermediate kNN degree we prune from (capped at maxM0_ == 2*M_). This
-    // mirrors CAGRA's own build_knn_graph -> optimize pipeline: build a richer kNN
-    // graph, then prune detourable edges and add reverse edges down to the target
-    // degree. Both are clamped so a tiny top layer is at most fully connected.
-    const int64_t knn_degree = std::min<int64_t>(appr_algo->maxM0_, num_pts - 1);
-    const int64_t out_degree = std::min<int64_t>(appr_algo->maxM_, knn_degree);
+    const int64_t knn_degree = std::min<int64_t>(storage.maxM0, num_pts - 1);
+    const int64_t out_degree = std::min<int64_t>(storage.maxM, knn_degree);
 
     // gather points from dataset to form query set on host
-    auto host_query_set = raft::make_host_matrix<T, int64_t>(num_pts, dim);
+    auto host_query_set =
+      raft::make_host_matrix<uint8_t, int64_t>(num_pts, static_cast<int64_t>(dim_bytes));
     // TODO: Use `raft::matrix::gather` when available as a public API
     // Issue: https://github.com/NVIDIA/raft/issues/2572
     [[maybe_unused]] const int nt_lvl =
@@ -2196,25 +2488,19 @@ from_cagra(raft::resources const& res,
 #pragma omp parallel for if (nt_lvl > 1) num_threads(nt_lvl)
     for (auto i = start_idx; i < end_idx; i++) {
       auto pt_id = order[i];
-      auto* src  = reinterpret_cast<const T*>(appr_algo->getDataByInternalId(pt_id));
-      std::copy(src, src + dim, &host_query_set(i - start_idx, 0));
+      auto* src  = storage.get_data_by_internal_id(pt_id);
+      std::memcpy(&host_query_set(i - start_idx, 0), src, dim_bytes);
     }
 
-    // find neighbors of the query set
     auto host_neighbors = raft::make_host_matrix<uint32_t, int64_t>(num_pts, out_degree);
     if (knn_degree > out_degree) {
-      // Build a denser intermediate kNN graph, then prune it down to out_degree with
-      // variable degree disabled (mirrors CAGRA's build_knn_graph -> optimize). The
-      // constant-degree optimize output is full fixed degree with no invalid padding.
       auto host_knn = raft::make_host_matrix<uint32_t, int64_t>(num_pts, knn_degree);
-      all_neighbors_graph(
-        res, raft::make_const_mdspan(host_query_set.view()), host_knn.view(), cagra_index.metric());
+      compute_neighbors(
+        res, host_query_set.data_handle(), num_pts, dim, host_knn.view(), cagra_index.metric);
       cuvs::neighbors::cagra::helpers::optimize(res, host_knn.view(), host_neighbors.view());
     } else {
-      all_neighbors_graph(res,
-                          raft::make_const_mdspan(host_query_set.view()),
-                          host_neighbors.view(),
-                          cagra_index.metric());
+      compute_neighbors(
+        res, host_query_set.data_handle(), num_pts, dim, host_neighbors.view(), cagra_index.metric);
     }
 
     {
@@ -2224,8 +2510,8 @@ from_cagra(raft::resources const& res,
 #pragma omp parallel for if (nt_lvl > 1) num_threads(nt_lvl)
       for (auto i = start_idx; i < end_idx; i++) {
         auto pt_id  = order[i];
-        auto ll_cur = appr_algo->get_linklist(pt_id, pt_level);
-        appr_algo->setListCount(ll_cur, host_neighbors.extent(1));
+        auto ll_cur = storage.get_linklist(pt_id, pt_level);
+        storage.set_list_count(ll_cur, host_neighbors.extent(1));
         auto* data     = (uint32_t*)(ll_cur + 1);
         auto neighbors = &host_neighbors(i - start_idx, 0);
         for (auto j = 0; j < host_neighbors.extent(1); j++) {
@@ -2235,11 +2521,11 @@ from_cagra(raft::resources const& res,
     }
   }
 
-  auto graph_ptr = cagra_index.graph().data_handle();
+  auto graph_ptr = cagra_index.graph_data;
   cudaPointerAttributes attr;
   RAFT_CUDA_TRY(cudaPointerGetAttributes(&attr, graph_ptr));
   bool is_host_accessible = false;
-  int64_t degree          = cagra_index.graph().extent(1);
+  int64_t degree          = cagra_index.graph_cols;
   if (attr.type == cudaMemoryTypeUnregistered) {
     is_host_accessible = true;
   } else if (attr.hostPointer != nullptr) {
@@ -2253,7 +2539,7 @@ from_cagra(raft::resources const& res,
     common::nvtx::range<common::nvtx::domain::cuvs> copy_scope("get_linklist0<host>");
 #pragma omp parallel for if (nt_base > 1) num_threads(nt_base)
     for (int64_t i = 0; i < n_rows; i++) {
-      auto ll_i            = appr_algo->get_linklist0(i);
+      auto ll_i            = storage.get_linklist0(i);
       auto* data           = (uint32_t*)(ll_i + 1);
       int64_t actual_count = 0;
       for (int64_t j = 0; j < degree; j++) {
@@ -2262,12 +2548,12 @@ from_cagra(raft::resources const& res,
         data[actual_count] = neighbor_id;
         actual_count++;
       }
-      appr_algo->setListCount(ll_i, actual_count);
+      storage.set_list_count(ll_i, actual_count);
     }
   } else {
     common::nvtx::range<common::nvtx::domain::cuvs> copy_scope("get_linklist0<device>");
-    RAFT_CUDA_TRY(cudaMemcpy2DAsync(appr_algo->get_linklist0(0) + 1,
-                                    appr_algo->size_data_per_element_,
+    RAFT_CUDA_TRY(cudaMemcpy2DAsync(storage.get_linklist0(0) + 1,
+                                    storage.size_data_per_element,
                                     graph_ptr,
                                     degree * sizeof(uint32_t),
                                     degree * sizeof(uint32_t),
@@ -2277,7 +2563,7 @@ from_cagra(raft::resources const& res,
     raft::resource::sync_stream(res);
 #pragma omp parallel for if (nt_base > 1) num_threads(nt_base)
     for (int64_t i = 0; i < n_rows; i++) {
-      auto ll_i            = appr_algo->get_linklist0(i);
+      auto ll_i            = storage.get_linklist0(i);
       auto* data           = (uint32_t*)(ll_i + 1);
       int64_t actual_count = degree;
       for (int64_t j = 0; j < degree; j++) {
@@ -2286,9 +2572,59 @@ from_cagra(raft::resources const& res,
           break;
         }
       }
-      appr_algo->setListCount(ll_i, actual_count);
+      storage.set_list_count(ll_i, actual_count);
     }
   }
+}
+
+template <typename T>
+CUVS_HNSW_NOINLINE std::unique_ptr<index<T>> from_cagra_gpu(
+  raft::resources const& res,
+  const index_params& params,
+  cagra_export_view<T> const& cagra_index,
+  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
+{
+  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::from_cagra<GPU>");
+
+  const void* source_dataset = nullptr;
+  int64_t n_rows, dim, source_stride;
+  bool device_copy;
+  if (dataset.has_value()) {
+    n_rows         = dataset->extent(0);
+    dim            = dataset->extent(1);
+    device_copy    = false;
+    source_dataset = dataset->data_handle();
+    source_stride  = dim;
+  } else if (cagra_index.is_host_index) {
+    RAFT_FAIL("hnsw::from_cagra<GPU> requires dataset for host CAGRA index");
+  } else if (cagra_index.device_dataset_data != nullptr) {
+    n_rows         = cagra_index.device_dataset_rows;
+    dim            = cagra_index.device_dataset_dim;
+    device_copy    = true;
+    source_dataset = cagra_index.device_dataset_data;
+    source_stride  = cagra_index.device_dataset_stride;
+  } else {
+    RAFT_FAIL("hnsw::from_cagra<GPU>: No dataset provided");
+  }
+
+  auto hnsw_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric, HnswHierarchy::GPU);
+  auto appr_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    hnsw_index->get_space(), n_rows, (cagra_index.graph_cols + 1) / 2, params.ef_construction);
+  appr_algo->cur_element_count = n_rows;
+
+  auto storage = make_hnsw_storage_view(*appr_algo);
+  populate_from_cagra_gpu_raw(res,
+                              params,
+                              to_raw_export_view(cagra_index),
+                              source_dataset,
+                              n_rows,
+                              dim,
+                              source_stride,
+                              device_copy,
+                              sizeof(T),
+                              storage,
+                              &all_neighbors_graph_raw_adapter<T>);
+
   hnsw_index->set_index(std::move(appr_algo));
   return hnsw_index;
 }
@@ -2336,45 +2672,106 @@ inline void validate_output_format(const index_params& params)
   RAFT_FAIL("Unsupported HNSW output format");
 }
 
-template <typename T, typename CagraIndexT>
-  requires is_cagra_hnsw_export_index_v<T, CagraIndexT>
-std::unique_ptr<index<T>> from_cagra(
+CUVS_HNSW_NOINLINE inline std::string validate_disk_cagra_index_directory(
+  const std::optional<cuvs::util::file_descriptor>& graph_fd)
+{
+  RAFT_EXPECTS(graph_fd.has_value() && graph_fd->is_valid(),
+               "Graph file descriptor is not available for disk-backed index");
+
+  std::string graph_path = graph_fd->get_path();
+  RAFT_EXPECTS(!graph_path.empty(), "Unable to get path from graph file descriptor");
+
+  std::string index_directory = std::filesystem::path(graph_path).parent_path().string();
+  RAFT_EXPECTS(
+    std::filesystem::exists(index_directory) && std::filesystem::is_directory(index_directory),
+    "Directory '%s' does not exist",
+    index_directory.c_str());
+  return index_directory;
+}
+
+CUVS_HNSW_NOINLINE inline std::optional<std::string> maybe_prepare_hnsw_spill_filename(
+  const index_params& params, int64_t n_rows, int graph_degree_int, size_t size_data_per_element)
+{
+  size_t per_element = size_data_per_element;
+  per_element += sizeof(void*) + sizeof(int) + sizeof(std::mutex);
+  per_element += 56;
+  if (params.hierarchy != HnswHierarchy::NONE) {
+    int m_used = std::max(2, (graph_degree_int + 1) / 2);
+    size_t size_links_per_element =
+      static_cast<size_t>(m_used) * sizeof(uint32_t) + sizeof(uint32_t);
+    per_element +=
+      static_cast<size_t>(size_links_per_element / std::log(static_cast<double>(m_used)));
+  }
+  size_t required_host = static_cast<size_t>(n_rows) * per_element;
+
+  std::optional<double> max_host_memory_gb = std::nullopt;
+  if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
+    const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
+    if (ace.max_host_memory_gb > 0) { max_host_memory_gb = ace.max_host_memory_gb; }
+  }
+  size_t available_host = get_available_memory(max_host_memory_gb).first;
+
+  RAFT_LOG_INFO("hnsw::from_cagra - in-memory HNSW requires ~%4.1f GB host mem, available %4.1f GB",
+                required_host / 1e9,
+                available_host / 1e9);
+
+  if (required_host < available_host) { return std::nullopt; }
+
+  RAFT_LOG_INFO("Not enough host memory for in-memory HNSW. Spilling HNSW index to disk.");
+  std::string index_directory;
+  if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
+    const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
+    if (!ace.build_dir.empty()) { index_directory = ace.build_dir; }
+  }
+  if (index_directory.empty()) {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::filesystem::path candidate;
+    do {
+      candidate = std::filesystem::temp_directory_path() / ("cuvs_hnsw_" + std::to_string(gen()));
+    } while (std::filesystem::exists(candidate));
+    index_directory = candidate.string();
+  }
+  std::filesystem::create_directories(index_directory);
+  RAFT_EXPECTS(
+    std::filesystem::exists(index_directory) && std::filesystem::is_directory(index_directory),
+    "Directory '%s' does not exist",
+    index_directory.c_str());
+
+  return (std::filesystem::path(index_directory) / "hnsw_index.bin").string();
+}
+
+template <typename T>
+CUVS_HNSW_NOINLINE std::unique_ptr<index<T>> from_cagra_impl(
   raft::resources const& res,
   const index_params& params,
-  CagraIndexT const& cagra_index,
-  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
+  cagra_export_view<T> const& cagra_index,
+  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset,
+  const void* raw_cagra_index,
+  void (*serialize_none_fn)(
+    raft::resources const&,
+    const std::string&,
+    const void*,
+    std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>>))
 {
   validate_output_format(params);
 
-  if constexpr (is_host_cagra_hnsw_export_index_v<T, CagraIndexT>) {
-    if (!cagra_index.dataset_fd().has_value() && !dataset.has_value()) {
+  if (cagra_index.is_host_index) {
+    if (!cagra_index.dataset_fd->has_value() && !dataset.has_value()) {
       RAFT_FAIL("hnsw::from_cagra requires dataset for host CAGRA index");
     }
   }
 
-  // special treatment for index on disk
-  if (cagra_index.dataset_fd().has_value() && cagra_index.graph_fd().has_value()) {
-    // Get directory from graph file descriptor
-    const auto& graph_fd = cagra_index.graph_fd();
-    RAFT_EXPECTS(graph_fd.has_value() && graph_fd->is_valid(),
-                 "Graph file descriptor is not available for disk-backed index");
-
-    std::string graph_path = graph_fd->get_path();
-    RAFT_EXPECTS(!graph_path.empty(), "Unable to get path from graph file descriptor");
-
-    std::string index_directory = std::filesystem::path(graph_path).parent_path().string();
-    RAFT_EXPECTS(
-      std::filesystem::exists(index_directory) && std::filesystem::is_directory(index_directory),
-      "Directory '%s' does not exist",
-      index_directory.c_str());
+  if (cagra_index.dataset_fd->has_value() && cagra_index.graph_fd->has_value()) {
+    std::string index_directory = validate_disk_cagra_index_directory(*cagra_index.graph_fd);
     if (params.output_format == HnswOutputFormat::GRAPH_ONLY) {
       RAFT_EXPECTS(dataset.has_value(),
                    "Layered HNSW serialization requires the original-order dataset.");
       auto artifact_path =
-        serialize_to_layered_hnswlib_from_disk(res, params, cagra_index, dataset.value());
+        serialize_to_layered_hnswlib_from_disk<T>(res, params, cagra_index, dataset.value());
 
       auto hnsw_index = std::make_unique<index_impl<T>>(
-        cagra_index.dim(), cagra_index.metric(), params.hierarchy, params.output_format);
+        cagra_index.dim, cagra_index.metric, params.hierarchy, params.output_format);
       hnsw_index->set_file_descriptor(cuvs::util::file_descriptor(artifact_path, O_RDONLY));
       return hnsw_index;
     }
@@ -2383,128 +2780,85 @@ std::unique_ptr<index<T>> from_cagra(
       (std::filesystem::path(index_directory) / "hnsw_index.bin").string();
     exclusive_hnsw_output_file output(index_filename);
 
-    serialize_to_hnswlib_from_disk(res, output.stream(), params, cagra_index);
+    serialize_to_hnswlib_from_disk<T>(res, output.stream(), params, cagra_index);
     output.publish();
 
-    // Create an empty HNSW index that holds the file descriptor
     auto hnsw_index = std::make_unique<index_impl<T>>(
-      cagra_index.dim(), cagra_index.metric(), params.hierarchy, params.output_format);
-
-    // Open file descriptor for the HNSW index file and transfer ownership to the index
+      cagra_index.dim, cagra_index.metric, params.hierarchy, params.output_format);
     hnsw_index->set_file_descriptor(cuvs::util::file_descriptor(index_filename, O_RDONLY));
 
     RAFT_LOG_INFO("HNSW index written to disk at: %s", index_filename.c_str());
-
     return hnsw_index;
   }
 
   RAFT_EXPECTS(params.output_format == HnswOutputFormat::HNSWLIB,
                "GRAPH_ONLY requires disk-backed ACE build artifacts");
 
-  // In-memory CAGRA index: the resulting HNSW index might still not fit in host memory.
-  // Estimate its host footprint and, if it does not fit, spill it to disk via
-  // serialize_to_hnswlib_from_inmem instead of constructing it in RAM (NONE/GPU only;
-  // the CPU hierarchy is not supported by the batched serializer, and GRAPH_ONLY is only
-  // produced from disk-backed ACE artifacts handled above).
   if (params.hierarchy == HnswHierarchy::NONE || params.hierarchy == HnswHierarchy::GPU) {
-    int64_t n_rows       = dataset.has_value() ? dataset->extent(0) : cagra_index.size();
-    int64_t dim          = dataset.has_value() ? dataset->extent(1) : cagra_index.dim();
-    int graph_degree_int = static_cast<int>(cagra_index.graph().extent(1));
+    int64_t n_rows       = dataset.has_value() ? dataset->extent(0) : cagra_index.size;
+    int64_t dim          = dataset.has_value() ? dataset->extent(1) : cagra_index.dim;
+    int graph_degree_int = static_cast<int>(cagra_index.graph_cols);
 
-    // Instantiate a size-1 dummy to read the exact per-element host footprint.
-    auto dummy_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric(), params.hierarchy);
+    auto dummy_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric, params.hierarchy);
     auto dummy_algo  = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
       dummy_index->get_space(), 1, (graph_degree_int + 1) / 2, params.ef_construction);
 
-    // The contiguous level-0 array (size_data_per_element_ = level-0 links + vector + label)
-    // dominates, but hnswlib allocates several additional per-element structures that are NOT
-    // part of it. These fixed-size costs (locks, hash map) don't shrink with the vector, so a
-    // flat percentage under-counts for low-dim/8-bit/small-M and hierarchical indexes. Model
-    // them explicitly instead:
-    //   - linkLists_   : char* per element
-    //   - element_levels_ : int per element
-    //   - link_list_locks_ : std::mutex per element (kept for the index lifetime)
-    //   - label_lookup_ : unordered_map<labeltype,tableint> node + bucket slot (~56 B upper bound)
-    //   - upper-level link lists (hierarchy != NONE only): expected
-    //     size_links_per_element / ln(M) bytes per element
-    size_t per_element = dummy_algo->size_data_per_element_;
-    per_element += sizeof(void*) + sizeof(int) + sizeof(std::mutex);
-    per_element += 56;  // unordered_map node + bucket slot (upper bound)
-    if (params.hierarchy != HnswHierarchy::NONE) {
-      int m_used = std::max(2, (graph_degree_int + 1) / 2);
-      size_t size_links_per_element =
-        static_cast<size_t>(m_used) * sizeof(uint32_t) + sizeof(uint32_t);
-      per_element +=
-        static_cast<size_t>(size_links_per_element / std::log(static_cast<double>(m_used)));
-    }
-    size_t required_host = static_cast<size_t>(n_rows) * per_element;
-
-    // Honor an explicit host-memory limit from ACE params (if configured), mirroring
-    // hnsw::build. This also makes the spill branch deterministically testable.
-    std::optional<double> max_host_memory_gb = std::nullopt;
-    if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
-      const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
-      if (ace.max_host_memory_gb > 0) { max_host_memory_gb = ace.max_host_memory_gb; }
-    }
-    size_t available_host = get_available_memory(max_host_memory_gb).first;
-
-    RAFT_LOG_INFO(
-      "hnsw::from_cagra - in-memory HNSW requires ~%4.1f GB host mem, available %4.1f GB",
-      required_host / 1e9,
-      available_host / 1e9);
-
-    if (required_host >= available_host) {
-      RAFT_LOG_INFO("Not enough host memory for in-memory HNSW. Spilling HNSW index to disk.");
-
-      // Use the ACE build_dir if configured, otherwise fallback to system temp
-      std::string index_directory;
-      if (std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params)) {
-        const auto& ace = std::get<graph_build_params::ace_params>(params.graph_build_params);
-        if (!ace.build_dir.empty()) { index_directory = ace.build_dir; }
-      }
-      if (index_directory.empty()) {
-        std::random_device rd;
-        std::mt19937_64 gen(rd());
-        std::filesystem::path candidate;
-        do {
-          candidate =
-            std::filesystem::temp_directory_path() / ("cuvs_hnsw_" + std::to_string(gen()));
-        } while (std::filesystem::exists(candidate));
-        index_directory = candidate.string();
-      }
-      std::filesystem::create_directories(index_directory);
-      RAFT_EXPECTS(
-        std::filesystem::exists(index_directory) && std::filesystem::is_directory(index_directory),
-        "Directory '%s' does not exist",
-        index_directory.c_str());
-
-      std::string index_filename =
-        (std::filesystem::path(index_directory) / "hnsw_index.bin").string();
-      exclusive_hnsw_output_file output(index_filename);
-
-      serialize_to_hnswlib_from_inmem(res, output.stream(), params, cagra_index, dataset);
+    if (auto spill_file = maybe_prepare_hnsw_spill_filename(
+          params, n_rows, graph_degree_int, dummy_algo->size_data_per_element_)) {
+      exclusive_hnsw_output_file output(*spill_file);
+      serialize_to_hnswlib_from_inmem<T>(res, output.stream(), params, cagra_index, dataset);
       output.publish();
 
-      // Create an empty HNSW index that holds the file descriptor
-      auto hnsw_index =
-        std::make_unique<index_impl<T>>(dim, cagra_index.metric(), params.hierarchy);
-      hnsw_index->set_file_descriptor(cuvs::util::file_descriptor(index_filename, O_RDONLY));
+      auto hnsw_index = std::make_unique<index_impl<T>>(dim, cagra_index.metric, params.hierarchy);
+      hnsw_index->set_file_descriptor(cuvs::util::file_descriptor(*spill_file, O_RDONLY));
 
-      RAFT_LOG_INFO("HNSW index written to disk at: %s", index_filename.c_str());
-
+      RAFT_LOG_INFO("HNSW index written to disk at: %s", spill_file->c_str());
       return hnsw_index;
     }
   }
 
   if (params.hierarchy == HnswHierarchy::NONE) {
-    return from_cagra<T, HnswHierarchy::NONE>(res, params, cagra_index, dataset);
+    common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::from_cagra<NONE>");
+    std::random_device dev;
+    std::mt19937 rng(dev());
+    std::uniform_int_distribution<std::mt19937::result_type> dist(0);
+    auto uuid            = std::to_string(dist(rng));
+    std::string filepath = "/tmp/" + uuid + ".bin";
+    serialize_none_fn(res, filepath, raw_cagra_index, dataset);
+
+    index<T>* hnsw_index = nullptr;
+    int dim              = dataset.has_value() ? static_cast<int>(dataset.value().extent(1))
+                                               : static_cast<int>(cagra_index.dim);
+    cuvs::neighbors::hnsw::deserialize(res, params, filepath, dim, cagra_index.metric, &hnsw_index);
+    std::filesystem::remove(filepath);
+    return std::unique_ptr<index<T>>(hnsw_index);
   } else if (params.hierarchy == HnswHierarchy::CPU) {
-    return from_cagra<T, HnswHierarchy::CPU>(res, params, cagra_index, dataset);
+    return from_cagra_cpu<T>(res, params, cagra_index, dataset);
   } else if (params.hierarchy == HnswHierarchy::GPU) {
-    return from_cagra<T, HnswHierarchy::GPU>(res, params, cagra_index, dataset);
+    return from_cagra_gpu<T>(res, params, cagra_index, dataset);
   } else {
     RAFT_FAIL("Unsupported hierarchy type");
   }
+}
+
+template <typename T, typename CagraIndexT>
+  requires is_cagra_hnsw_export_index_v<T, CagraIndexT>
+std::unique_ptr<index<T>> from_cagra(
+  raft::resources const& res,
+  const index_params& params,
+  CagraIndexT const& cagra_index,
+  std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> dataset)
+{
+  auto view = make_cagra_export_view<T>(cagra_index);
+  auto serialize_none =
+    +[](raft::resources const& r,
+        const std::string& filepath,
+        const void* raw,
+        std::optional<raft::host_matrix_view<const T, int64_t, raft::row_major>> ds) {
+      cuvs::neighbors::cagra::serialize_to_hnswlib(
+        r, filepath, *static_cast<const CagraIndexT*>(raw), ds);
+    };
+  return from_cagra_impl<T>(res, params, view, dataset, &cagra_index, serialize_none);
 }
 
 template <typename T>
@@ -2623,12 +2977,30 @@ void serialize(raft::resources const& res, const std::string& filename, const in
   hnswlib_index->saveIndex(filename);
 }
 
-template <typename T>
-auto deserialize_layered_hnswlib(raft::resources const& res,
-                                 const std::string& artifact_path,
-                                 const std::string& dataset_path) -> std::unique_ptr<index<T>>
+struct layered_hnsw_load_context {
+  cuvs::util::file_descriptor artifact_fd;
+  layered_hnsw_file_metadata metadata;
+  cuvs::distance::DistanceType metric;
+  int dim;
+  size_t base_nodes_offset;
+  size_t base_links_offset;
+  size_t upper_nodes_offset;
+  size_t upper_links_offset;
+  size_t deserialize_progress_total_bytes;
+  size_t deserialize_progress_bytes;
+  size_t deserialize_next_progress_percent;
+  std::vector<uint8_t> levels_u8;
+  std::chrono::steady_clock::time_point total_start_time;
+};
+
+CUVS_HNSW_NOINLINE inline auto read_layered_hnswlib_header_and_levels(
+  const std::string& artifact_path,
+  const std::string& dataset_path,
+  size_t elem_size,
+  npy_file& dataset_file_out,
+  void (*validate_dataset_fn)(const npy_file&, const std::string&, const char*),
+  npy_file (*open_dataset_fn)(const std::string&)) -> layered_hnsw_load_context
 {
-  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::deserialize_layered");
   const auto total_start_time    = std::chrono::steady_clock::now();
   const auto metadata_start_time = std::chrono::steady_clock::now();
   cuvs::util::file_descriptor artifact_fd(artifact_path, O_RDONLY);
@@ -2715,19 +3087,19 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
                 to_gib(artifact_size));
 
   const auto dataset_open_start_time = std::chrono::steady_clock::now();
-  auto dataset_file                  = open_layered_dataset_file<T>(dataset_path);
+  dataset_file_out                   = open_dataset_fn(dataset_path);
   const auto dataset_open_elapsed_ms = elapsed_ms_since(dataset_open_start_time);
 
-  RAFT_EXPECTS(dataset_file.shape.size() == 2 && dataset_file.shape[0] == metadata.n_rows &&
-                 dataset_file.shape[1] == metadata.dim,
+  RAFT_EXPECTS(dataset_file_out.shape.size() == 2 && dataset_file_out.shape[0] == metadata.n_rows &&
+                 dataset_file_out.shape[1] == metadata.dim,
                "Layered HNSW dataset shape mismatch: artifact rows=%zu dim=%zu, dataset rows=%zu "
                "dim=%zu path=%s",
                metadata.n_rows,
                metadata.dim,
-               dataset_file.shape.size() > 0 ? dataset_file.shape[0] : 0,
-               dataset_file.shape.size() > 1 ? dataset_file.shape[1] : 0,
+               dataset_file_out.shape.size() > 0 ? dataset_file_out.shape[0] : 0,
+               dataset_file_out.shape.size() > 1 ? dataset_file_out.shape[1] : 0,
                dataset_path.c_str());
-  validate_npy_file<T>(dataset_file, dataset_path, "Layered HNSW dataset");
+  validate_dataset_fn(dataset_file_out, dataset_path, "Layered HNSW dataset");
   RAFT_EXPECTS(metadata.levels_bytes == metadata.n_rows * sizeof(uint8_t),
                "Layered HNSW levels section size mismatch");
   RAFT_EXPECTS(metadata.base_nodes_bytes == metadata.n_rows * sizeof(uint32_t),
@@ -2748,32 +3120,14 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
                 dataset_open_elapsed_ms,
                 dataset_path.c_str());
 
-  const auto dataset_total_bytes = metadata.n_rows * metadata.dim * sizeof(T);
+  const auto dataset_total_bytes = metadata.n_rows * metadata.dim * elem_size;
   const auto deserialize_progress_total_bytes =
     metadata.levels_bytes + dataset_total_bytes + metadata.base_nodes_bytes +
     metadata.base_links_bytes + metadata.upper_nodes_bytes + metadata.upper_links_bytes;
-  size_t deserialize_progress_bytes        = 0;
-  size_t deserialize_next_progress_percent = 10;
-  auto log_deserialize_progress            = [&](size_t bytes_loaded) {
-    if (deserialize_progress_total_bytes == 0) { return; }
-    deserialize_progress_bytes =
-      std::min(deserialize_progress_total_bytes, deserialize_progress_bytes + bytes_loaded);
-    const auto progress_percent =
-      (deserialize_progress_bytes * 100) / deserialize_progress_total_bytes;
-    const auto progress_step = std::min<size_t>(100, (progress_percent / 10) * 10);
-    if (progress_step >= deserialize_next_progress_percent) {
-      RAFT_LOG_INFO("Layered HNSW load: deserialize progress %zu%% (%.2f/%.2f GiB)",
-                    progress_step,
-                    to_gib(deserialize_progress_bytes),
-                    to_gib(deserialize_progress_total_bytes));
-      deserialize_next_progress_percent = progress_step + 10;
-    }
-  };
 
   const auto levels_start_time = std::chrono::steady_clock::now();
   std::vector<uint8_t> levels_u8(metadata.n_rows);
   cuvs::util::read_large_file(artifact_fd, levels_u8.data(), metadata.levels_bytes, levels_offset);
-  log_deserialize_progress(metadata.levels_bytes);
   const auto max_level_in_levels = *std::max_element(levels_u8.begin(), levels_u8.end());
   RAFT_EXPECTS(static_cast<int>(max_level_in_levels) == metadata.maxlevel,
                "Layered HNSW levels max level (%d) does not match artifact maxlevel (%d)",
@@ -2784,36 +3138,75 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
                 levels_elapsed_ms,
                 static_cast<double>(metadata.levels_bytes) / (1024.0 * 1024.0));
 
-  const auto allocation_start_time = std::chrono::steady_clock::now();
-  auto hnsw_index =
-    std::make_unique<index_impl<T>>(dim, metric, HnswHierarchy::GPU, HnswOutputFormat::GRAPH_ONLY);
-  auto appr_algo = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
-    hnsw_index->get_space(), metadata.n_rows, metadata.M, metadata.ef_construction);
-  appr_algo->cur_element_count = metadata.n_rows;
-  appr_algo->maxlevel_         = metadata.maxlevel;
-  appr_algo->enterpoint_node_  = metadata.enterpoint_node;
-  std::fill_n(appr_algo->linkLists_, metadata.n_rows, nullptr);
-  RAFT_EXPECTS(appr_algo->size_links_level0_ == metadata.base_link_row_bytes,
+  size_t progress_bytes = std::min(deserialize_progress_total_bytes, metadata.levels_bytes);
+  size_t next_percent   = 10;
+  if (deserialize_progress_total_bytes > 0) {
+    const auto p    = (progress_bytes * 100) / deserialize_progress_total_bytes;
+    const auto step = std::min<size_t>(100, (p / 10) * 10);
+    if (step >= next_percent) {
+      RAFT_LOG_INFO("Layered HNSW load: deserialize progress %zu%% (%.2f/%.2f GiB)",
+                    step,
+                    to_gib(progress_bytes),
+                    to_gib(deserialize_progress_total_bytes));
+      next_percent = step + 10;
+    }
+  }
+
+  return layered_hnsw_load_context{std::move(artifact_fd),
+                                   std::move(metadata),
+                                   metric,
+                                   dim,
+                                   base_nodes_offset,
+                                   base_links_offset,
+                                   upper_nodes_offset,
+                                   upper_links_offset,
+                                   deserialize_progress_total_bytes,
+                                   progress_bytes,
+                                   next_percent,
+                                   std::move(levels_u8),
+                                   total_start_time};
+}
+
+CUVS_HNSW_NOINLINE inline void populate_layered_hnswlib_storage(layered_hnsw_load_context& ctx,
+                                                                const npy_file& dataset_file,
+                                                                size_t elem_size,
+                                                                const hnsw_storage_view& storage)
+{
+  const auto& metadata  = ctx.metadata;
+  auto& artifact_fd     = ctx.artifact_fd;
+  const auto& levels_u8 = ctx.levels_u8;
+
+  auto log_deserialize_progress = [&](size_t bytes_loaded) {
+    if (ctx.deserialize_progress_total_bytes == 0) { return; }
+    ctx.deserialize_progress_bytes =
+      std::min(ctx.deserialize_progress_total_bytes, ctx.deserialize_progress_bytes + bytes_loaded);
+    const auto progress_percent =
+      (ctx.deserialize_progress_bytes * 100) / ctx.deserialize_progress_total_bytes;
+    const auto progress_step = std::min<size_t>(100, (progress_percent / 10) * 10);
+    if (progress_step >= ctx.deserialize_next_progress_percent) {
+      RAFT_LOG_INFO("Layered HNSW load: deserialize progress %zu%% (%.2f/%.2f GiB)",
+                    progress_step,
+                    to_gib(ctx.deserialize_progress_bytes),
+                    to_gib(ctx.deserialize_progress_total_bytes));
+      ctx.deserialize_next_progress_percent = progress_step + 10;
+    }
+  };
+
+  RAFT_EXPECTS(storage.size_links_level0 == metadata.base_link_row_bytes,
                "Layered HNSW base link row size mismatch");
-  RAFT_EXPECTS(appr_algo->size_links_per_element_ == metadata.upper_link_row_bytes,
+  RAFT_EXPECTS(storage.size_links_per_element == metadata.upper_link_row_bytes,
                "Layered HNSW upper link row size mismatch");
-  RAFT_EXPECTS(appr_algo->maxM0_ == metadata.maxM0 && appr_algo->maxM_ == metadata.maxM,
+  RAFT_EXPECTS(storage.maxM0 == metadata.maxM0 && storage.maxM == metadata.maxM,
                "Layered HNSW M parameter mismatch");
-  const auto allocation_elapsed_ms = elapsed_ms_since(allocation_start_time);
-  RAFT_LOG_INFO(
-    "Layered HNSW load: allocated hnswlib storage in %ld ms (base=%.2f GiB upper=%.2f GiB)",
-    allocation_elapsed_ms,
-    to_gib(metadata.n_rows * appr_algo->size_data_per_element_),
-    to_gib(metadata.upper_nodes_count * metadata.upper_link_row_bytes));
 
   [[maybe_unused]] const auto num_threads = cuvs::core::omp::get_max_threads();
 
   const size_t target_batch_bytes = 64 * 1024 * 1024;
-  const size_t dataset_row_bytes  = metadata.dim * sizeof(T);
+  const size_t dataset_row_bytes  = metadata.dim * elem_size;
   const size_t batch_size =
     std::min(metadata.n_rows, std::max<size_t>(1, target_batch_bytes / dataset_row_bytes));
-  auto dataset_buffer =
-    raft::make_host_matrix<T, int64_t>(static_cast<int64_t>(batch_size), metadata.dim);
+  auto dataset_buffer = raft::make_host_matrix<uint8_t, int64_t>(
+    static_cast<int64_t>(batch_size), static_cast<int64_t>(dataset_row_bytes));
 
   const auto base_start_time = std::chrono::steady_clock::now();
   std::chrono::steady_clock::duration dataset_read_time{};
@@ -2821,12 +3214,12 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
   size_t dataset_bytes_read = 0;
   for (size_t batch_start = 0; batch_start < metadata.n_rows; batch_start += batch_size) {
     const auto current_batch_size    = std::min(batch_size, metadata.n_rows - batch_start);
-    const auto current_dataset_bytes = current_batch_size * metadata.dim * sizeof(T);
+    const auto current_dataset_bytes = current_batch_size * dataset_row_bytes;
     auto batch_timer                 = std::chrono::steady_clock::now();
     cuvs::util::read_large_file(dataset_file.fd,
                                 dataset_buffer.data_handle(),
                                 current_dataset_bytes,
-                                dataset_file.header_size + batch_start * metadata.dim * sizeof(T));
+                                dataset_file.header_size + batch_start * dataset_row_bytes);
     dataset_read_time += std::chrono::steady_clock::now() - batch_timer;
     dataset_bytes_read += current_dataset_bytes;
 
@@ -2836,17 +3229,17 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
 #pragma omp parallel for if (nt_cur > 1) num_threads(nt_cur) \
   reduction(|| : link_list_allocation_failed)
     for (int64_t batch_idx = 0; batch_idx < static_cast<int64_t>(current_batch_size); ++batch_idx) {
-      const auto i                  = batch_start + static_cast<size_t>(batch_idx);
-      auto level                    = static_cast<int32_t>(levels_u8[i]);
-      appr_algo->element_levels_[i] = level;
-      memcpy(appr_algo->getDataByInternalId(i),
-             dataset_buffer.data_handle() + batch_idx * metadata.dim,
-             appr_algo->data_size_);
-      *appr_algo->getExternalLabeLp(i) = static_cast<hnswlib::labeltype>(i);
+      const auto i                 = batch_start + static_cast<size_t>(batch_idx);
+      auto level                   = static_cast<int32_t>(levels_u8[i]);
+      (*storage.element_levels)[i] = level;
+      memcpy(storage.get_data_by_internal_id(i),
+             dataset_buffer.data_handle() + static_cast<size_t>(batch_idx) * dataset_row_bytes,
+             storage.data_size);
+      *storage.get_external_label_ptr(i) = static_cast<hnswlib::labeltype>(i);
       if (level > 0) {
-        const auto link_list_size = appr_algo->size_links_per_element_ * level + 1;
-        appr_algo->linkLists_[i]  = static_cast<char*>(malloc(link_list_size));
-        if (appr_algo->linkLists_[i] == nullptr) {
+        const auto link_list_size = storage.size_links_per_element * level + 1;
+        storage.link_lists[i]     = static_cast<char*>(malloc(link_list_size));
+        if (storage.link_lists[i] == nullptr) {
           link_list_allocation_failed = true;
           continue;
         }
@@ -2854,8 +3247,8 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
     }
     if (link_list_allocation_failed) {
       for (size_t i = 0; i < metadata.n_rows; ++i) {
-        free(appr_algo->linkLists_[i]);
-        appr_algo->linkLists_[i] = nullptr;
+        free(storage.link_lists[i]);
+        storage.link_lists[i] = nullptr;
       }
       throw std::runtime_error("Not enough memory to allocate HNSW upper linklists");
     }
@@ -2891,11 +3284,11 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
     cuvs::util::read_large_file(artifact_fd,
                                 base_node_buffer.data(),
                                 current_batch_size * sizeof(uint32_t),
-                                base_nodes_offset + batch_start * sizeof(uint32_t));
+                                ctx.base_nodes_offset + batch_start * sizeof(uint32_t));
     cuvs::util::read_large_file(artifact_fd,
                                 base_link_buffer.data(),
                                 current_batch_size * metadata.base_link_row_bytes,
-                                base_links_offset + batch_start * metadata.base_link_row_bytes);
+                                ctx.base_links_offset + batch_start * metadata.base_link_row_bytes);
     base_topology_read_time += std::chrono::steady_clock::now() - batch_timer;
     base_topology_bytes_read += current_base_topology_bytes;
 
@@ -2909,7 +3302,7 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
         invalid_node_id = true;
         continue;
       }
-      auto ll0 = appr_algo->get_linklist0(node_id);
+      auto ll0 = storage.get_linklist0(node_id);
       memcpy(ll0,
              base_link_buffer.data() + batch_idx * metadata.base_link_row_bytes,
              metadata.base_link_row_bytes);
@@ -2947,12 +3340,12 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
         artifact_fd,
         node_buffer.data(),
         current_batch_size * sizeof(uint32_t),
-        upper_nodes_offset + (layer.node_offset + batch_start) * sizeof(uint32_t));
+        ctx.upper_nodes_offset + (layer.node_offset + batch_start) * sizeof(uint32_t));
       cuvs::util::read_large_file(
         artifact_fd,
         link_buffer.data(),
         current_batch_size * metadata.upper_link_row_bytes,
-        upper_links_offset + (layer.link_offset + batch_start) * metadata.upper_link_row_bytes);
+        ctx.upper_links_offset + (layer.link_offset + batch_start) * metadata.upper_link_row_bytes);
       upper_read_time += std::chrono::steady_clock::now() - batch_timer;
       upper_bytes_read += current_upper_bytes;
       batch_timer                       = std::chrono::steady_clock::now();
@@ -2972,7 +3365,7 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
           invalid_node_level = true;
           continue;
         }
-        auto ll = appr_algo->get_linklist(node_id, layer.level);
+        auto ll = storage.get_linklist(node_id, layer.level);
         memcpy(ll,
                link_buffer.data() + batch_idx * metadata.upper_link_row_bytes,
                metadata.upper_link_row_bytes);
@@ -2993,10 +3386,44 @@ auto deserialize_layered_hnswlib(raft::resources const& res,
     to_gib(upper_bytes_read),
     throughput_gib_per_s(upper_bytes_read, upper_read_time),
     elapsed_ms(upper_copy_time));
+}
+
+template <typename T>
+auto deserialize_layered_hnswlib(raft::resources const& res,
+                                 const std::string& artifact_path,
+                                 const std::string& dataset_path) -> std::unique_ptr<index<T>>
+{
+  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::deserialize_layered");
+  npy_file dataset_file;
+  auto ctx = read_layered_hnswlib_header_and_levels(artifact_path,
+                                                    dataset_path,
+                                                    sizeof(T),
+                                                    dataset_file,
+                                                    &validate_npy_file<T>,
+                                                    &open_layered_dataset_file<T>);
+
+  const auto allocation_start_time = std::chrono::steady_clock::now();
+  auto hnsw_index                  = std::make_unique<index_impl<T>>(
+    ctx.dim, ctx.metric, HnswHierarchy::GPU, HnswOutputFormat::GRAPH_ONLY);
+  auto appr_algo = std::make_unique<hnswlib::HierarchicalNSW<typename hnsw_dist_t<T>::type>>(
+    hnsw_index->get_space(), ctx.metadata.n_rows, ctx.metadata.M, ctx.metadata.ef_construction);
+  appr_algo->cur_element_count = ctx.metadata.n_rows;
+  appr_algo->maxlevel_         = ctx.metadata.maxlevel;
+  appr_algo->enterpoint_node_  = ctx.metadata.enterpoint_node;
+  std::fill_n(appr_algo->linkLists_, ctx.metadata.n_rows, nullptr);
+  const auto allocation_elapsed_ms = elapsed_ms_since(allocation_start_time);
+  RAFT_LOG_INFO(
+    "Layered HNSW load: allocated hnswlib storage in %ld ms (base=%.2f GiB upper=%.2f GiB)",
+    allocation_elapsed_ms,
+    to_gib(ctx.metadata.n_rows * appr_algo->size_data_per_element_),
+    to_gib(ctx.metadata.upper_nodes_count * ctx.metadata.upper_link_row_bytes));
+
+  auto storage = make_hnsw_storage_view(*appr_algo);
+  populate_layered_hnswlib_storage(ctx, dataset_file, sizeof(T), storage);
 
   hnsw_index->set_index(std::move(appr_algo));
   RAFT_LOG_INFO("Layered HNSW load: total deserialize completed in %ld ms",
-                elapsed_ms_since(total_start_time));
+                elapsed_ms_since(ctx.total_start_time));
   return hnsw_index;
 }
 
@@ -3048,18 +3475,14 @@ void deserialize(raft::resources const& res,
  * 3. Building a CAGRA index with the chosen algorithm in (2)
  * 4. Converting the CAGRA index to HNSW format (in-memory or disk-backed)
  */
-template <typename T>
-std::unique_ptr<index<T>> build(raft::resources const& res,
-                                const index_params& params,
-                                raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)
+CUVS_HNSW_NOINLINE inline cuvs::neighbors::cagra::index_params prepare_hnsw_build_cagra_params(
+  raft::resources const& res,
+  const index_params& params,
+  raft::matrix_extent<int64_t> extents,
+  cudaDataType_t dtype)
 {
-  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::build<ACE>");
   validate_output_format(params);
 
-  // GRAPH_ONLY materializes the layered index from disk-backed ACE artifacts, so it
-  // requires a GPU hierarchy and ACE disk mode with a build directory. Validate up front; this
-  // also forces the CAGRA build below onto the ACE disk path (use_ace becomes true because ACE
-  // params are set).
   if (params.output_format == HnswOutputFormat::GRAPH_ONLY) {
     RAFT_EXPECTS(std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params),
                  "GRAPH_ONLY requires ACE parameters to be configured");
@@ -3069,21 +3492,18 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
   }
 
   cuvs::neighbors::cagra::index_params cagra_params =
-    cagra::index_params::from_hnsw_params(dataset.extents(),
+    cagra::index_params::from_hnsw_params(extents,
                                           params.M,
                                           params.ef_construction,
                                           cagra::hnsw_heuristic_type::SAME_GRAPH_FOOTPRINT,
                                           params.metric);
   cagra_params.metric = params.metric;
 
-  // If the user explicitly configured ACE, honor it. Otherwise (default params) apply a
-  // heuristic that falls back to ACE only when an in-memory CAGRA build would not fit in
-  // the available host/device memory.
   bool use_ace = std::holds_alternative<graph_build_params::ace_params>(params.graph_build_params);
 
   if (std::holds_alternative<std::monostate>(params.graph_build_params)) {
-    auto [required_host, required_dev] = cuvs::neighbors::cagra::helpers::cagra_build_mem_usage(
-      res, dataset.extents(), to_cuda_data_type<T>(), cagra_params);
+    auto [required_host, required_dev] =
+      cuvs::neighbors::cagra::helpers::cagra_build_mem_usage(res, extents, dtype, cagra_params);
     auto [available_host, available_dev] = get_available_memory();
 
     RAFT_LOG_INFO("CAGRA in memory build, required host mem %4.1f GB, GPU mem %4.1f GB",
@@ -3106,7 +3526,6 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
         ? std::get<graph_build_params::ace_params>(params.graph_build_params)
         : graph_build_params::ace_params{};
 
-    // Configure ACE parameters for CAGRA
     cuvs::neighbors::cagra::graph_build_params::ace_params cagra_ace_params;
     cagra_ace_params.npartitions        = ace_params.npartitions;
     cagra_ace_params.ef_construction    = params.ef_construction;
@@ -3116,15 +3535,25 @@ std::unique_ptr<index<T>> build(raft::resources const& res,
     cagra_ace_params.max_gpu_memory_gb  = ace_params.max_gpu_memory_gb;
     cagra_params.graph_build_params     = cagra_ace_params;
   }
+  return cagra_params;
+}
 
-  // Public HNSW API uses host_matrix_view; CAGRA build expects a dataset view.
-  // Host build stores only the graph; vectors are passed separately to from_cagra below.
+template <typename T>
+std::unique_ptr<index<T>> build(raft::resources const& res,
+                                const index_params& params,
+                                raft::host_matrix_view<const T, int64_t, raft::row_major> dataset)
+{
+  common::nvtx::range<common::nvtx::domain::cuvs> fun_scope("hnsw::build<ACE>");
+  auto cagra_params =
+    prepare_hnsw_build_cagra_params(res, params, dataset.extents(), to_cuda_data_type<T>());
+
   auto host_standard_view = cuvs::neighbors::make_host_standard_dataset_view(dataset);
   auto ace_host_index     = cuvs::neighbors::cagra::build(res, cagra_params, host_standard_view);
 
   RAFT_LOG_INFO("hnsw::build - Converting CAGRA index to HNSW format");
-
   return from_cagra<T>(res, params, ace_host_index, std::make_optional(dataset));
 }
 
 }  // namespace cuvs::neighbors::hnsw::detail
+
+#undef CUVS_HNSW_NOINLINE
