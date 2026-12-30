@@ -1634,9 +1634,11 @@ if(NOT BUILD_CPU_ONLY)
   )
   target_compile_options(
     cuvs_objs
-    PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
-            "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
-            "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+    PRIVATE
+      "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
+      "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
   )
 
   target_compile_definitions(
@@ -1742,6 +1744,7 @@ if(NOT BUILD_CPU_ONLY)
               $<COMPILE_ONLY:cuco::cuco> CUDA::nvJitLink CUDA::nvrtc rtcx::rtcx kvikio::kvikio
       INTERFACE $<LINK_ONLY:kvikio::kvikio>
     )
+    target_link_options(cuvs PRIVATE "$<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--gc-sections>")
 
   endif()
 
@@ -1819,6 +1822,9 @@ target_compile_definitions(cuvs::cuvs INTERFACE $<$<BOOL:${CUVS_NVTX}>:NVTX_ENAB
   # * cuvs_c -------------------------------------------------------------------------------
   if(BUILD_C_LIBRARY)
     add_subdirectory(../c c)
+    if(TARGET cuvs_c)
+      target_link_options(cuvs_c PRIVATE "$<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--gc-sections>")
+    endif()
   endif()
 
   # ################################################################################################
