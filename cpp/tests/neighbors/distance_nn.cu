@@ -18,6 +18,7 @@
 #include <raft/matrix/init.cuh>
 #include <raft/util/cudart_utils.hpp>
 
+#include <algorithm>
 #include <limits>
 #include <vector>
 
@@ -47,6 +48,32 @@ __global__ void fill_int8(int8_t* buff, int len, int seed_offset)
     int hash = (i + seed_offset) * 1103515245 + 12345;
     buff[i]  = static_cast<int8_t>((hash >> 16) & 0xFF);
   }
+}
+
+template <typename IdxT>
+struct RefNnKey {
+  IdxT m;
+  IdxT n;
+  IdxT k;
+  DistanceType metric;
+  bool sqrt;
+  uint64_t rng_seed;
+  bool operator==(const RefNnKey&) const = default;
+};
+
+template <typename DataT, typename AccT, typename OutT, typename IdxT>
+struct RefNnCacheEntry {
+  RefNnKey<IdxT> key;
+  std::vector<OutT> ref_out_h;
+};
+
+// Host-only reference cache shared across fused and unfused suites for identical inputs (zero GPU
+// memory retained).
+template <typename DataT, typename AccT, typename OutT, typename IdxT>
+auto& ref_nn_host_cache()
+{
+  static std::vector<RefNnCacheEntry<DataT, AccT, OutT, IdxT>> cache;
+  return cache;
 }
 
 template <typename DataT, typename AccT, typename IdxT, ImplType impl>
@@ -148,8 +175,22 @@ class NNTest : public ::testing::TestWithParam<NNInputs<IdxT>> {
     raft::device_vector<char, IdxT> workspace =
       raft::make_device_vector<char, IdxT>(handle, workspace_size);
 
-    ref_nn<DataT, AccT, OutT, IdxT>(
-      handle, ref_out.data_handle(), x.data_handle(), y.data_handle(), m, n, k, sqrt, metric);
+    auto& cache = ref_nn_host_cache<DataT, AccT, OutT, IdxT>();
+    const RefNnKey<IdxT> key{m, n, k, metric, sqrt, params_.rng_seed};
+    auto it =
+      std::find_if(cache.begin(), cache.end(), [&](const auto& entry) { return entry.key == key; });
+    if (it != cache.end()) {
+      raft::update_device(ref_out.data_handle(), it->ref_out_h.data(), m, stream.get());
+    } else {
+      ref_nn<DataT, AccT, OutT, IdxT>(
+        handle, ref_out.data_handle(), x.data_handle(), y.data_handle(), m, n, k, sqrt, metric);
+      if (cache.size() < 64) {
+        std::vector<OutT> host_ref(m);
+        raft::update_host(host_ref.data(), ref_out.data_handle(), m, stream.get());
+        raft::resource::sync_stream(handle, stream);
+        cache.push_back({key, std::move(host_ref)});
+      }
+    }
 
     if constexpr (impl == ImplType::fused) {
       auto run_top_1_nn = [&](auto output) {
