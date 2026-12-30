@@ -48,21 +48,14 @@ jobs:
       packages: read
       pull-requests: read
     uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-tests.yaml@main
-    # Split the C++ tests across several jobs for each CUDA/GPU configuration
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-        num_shards: [4]
     with:
       build_type: ${{ inputs.build_type }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
-      script: "ci/test_cpp.sh ${{ matrix.shard }} ${{ matrix.num_shards }}"
+      script: ci/test_cpp.sh
       sha: ${{ inputs.sha }}
       cache-paths: .cache/cuda-jit
-      # One cache per test shard: each shard links a different set of kernels.
-      cache-key-prefix: libcuvs-cudajit-v1-shard${{ matrix.shard }}of${{ matrix.num_shards }}
+      cache-key-prefix: libcuvs-cudajit-v1
       # Caches are immutable. Re-key when the JIT-relevant sources change so a completed run can
       # save newly compiled entries; restore a compatible earlier archive first.
       cache-key-files: |
