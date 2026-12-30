@@ -1324,13 +1324,6 @@ if(NOT BUILD_CPU_ONLY)
       "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/iface/iface_pq_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
   )
   generate_inst_matrix(
-    nn_descent_inst_files
-    MATRIX_JSON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/nn_descent_matrix.json"
-    INPUT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/nn_descent_inst.cu.in"
-    OUTPUT_FILE_FORMAT
-      "${CMAKE_CURRENT_BINARY_DIR}/src/neighbors/nn_descent_inst_data_@data_abbrev@_index_@index_abbrev@.cu"
-  )
-  generate_inst_matrix(
     refine_device_inst_files
     MATRIX_JSON_FILE
       "${CMAKE_CURRENT_SOURCE_DIR}/src/neighbors/refine/detail/refine_device_matrix.json"
@@ -1458,10 +1451,9 @@ if(NOT BUILD_CPU_ONLY)
     src/neighbors/ivf_rabitq/gpu_index/ivf_rabitq_quantizer_kernels.cu
     src/neighbors/ivf_rabitq/ivf_rabitq_host.cpp
     src/neighbors/ivf_sq/ivf_sq_kernels.cu
-    src/neighbors/nn_descent.cu
-    ${nn_descent_inst_files}
-    src/neighbors/nn_descent_gnnd_inst.cu
-    src/neighbors/nn_descent_index.cpp
+    src/neighbors/detail/nn_descent_local_join_bbq.cu
+    src/neighbors/detail/nn_descent_local_join_f_h.cu
+    src/neighbors/detail/nn_descent_local_join_u8_i8.cu
     ${refine_device_inst_files}
     ${refine_host_inst_files}
     src/neighbors/scann/scann_build_float.cu

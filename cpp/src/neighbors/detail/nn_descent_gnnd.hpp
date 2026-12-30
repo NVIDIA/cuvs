@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "nn_descent_types.hpp"
+
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <raft/core/detail/macros.hpp>
@@ -24,37 +26,8 @@
 
 namespace cuvs::neighbors::nn_descent::detail {
 
-using DistData_t = float;
-constexpr int counter_interval{100};
-template <typename Index_t>
-struct InternalID_t;
-
-inline size_t roundUp32(size_t num) { return (num + 31) / 32 * 32; }
-
-// InternalID_t uses 1 bit for marking (new or old).
-template <>
-struct InternalID_t<int> {
- private:
-  using Index_t = int;
-  Index_t id_{std::numeric_limits<Index_t>::max()};
-
- public:
-  inline _RAFT_HOST_DEVICE bool is_new() const { return id_ >= 0; }
-  inline _RAFT_HOST_DEVICE Index_t& id_with_flag() { return id_; }
-  inline _RAFT_HOST_DEVICE Index_t id() const
-  {
-    if (is_new()) return id_;
-    return -id_ - 1;
-  }
-  inline _RAFT_HOST_DEVICE void mark_old()
-  {
-    if (id_ >= 0) id_ = -id_ - 1;
-  }
-  inline _RAFT_HOST_DEVICE bool operator==(const InternalID_t<int>& other) const
-  {
-    return id() == other.id();
-  }
-};
+// DistData_t, NUM_SAMPLES, DEGREE_ON_DEVICE, BLOCK_SIZE, roundUp32, and InternalID_t
+// are defined in nn_descent_types.hpp.
 
 struct BuildConfig {
   size_t max_dataset_size;

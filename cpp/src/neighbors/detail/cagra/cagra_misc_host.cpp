@@ -1002,4 +1002,79 @@ CUVS_INST_CAGRA_EXTEND(uint8_t, uint32_t);
 
 }  // namespace cuvs::neighbors::cagra
 
+#include <cuvs/core/cuda_fp16.hpp>
+#include <cuvs/neighbors/nn_descent.hpp>
+#include <neighbors/detail/nn_descent_gnnd.hpp>
+#include <neighbors/nn_descent.cuh>
+
+namespace cuvs::neighbors::nn_descent {
+
+#define CUVS_INST_NN_DESCENT(DataT, IdxT)                                                     \
+  auto build(raft::resources const& handle,                                                   \
+             const cuvs::neighbors::nn_descent::index_params& params,                         \
+             raft::device_matrix_view<const DataT, int64_t, raft::row_major> dataset,         \
+             std::optional<raft::host_matrix_view<uint32_t, int64_t, raft::row_major>> graph) \
+    -> cuvs::neighbors::nn_descent::index<IdxT>                                               \
+  {                                                                                           \
+    if (!graph.has_value()) {                                                                 \
+      return cuvs::neighbors::nn_descent::build<DataT, IdxT>(handle, params, dataset);        \
+    } else {                                                                                  \
+      std::optional<raft::device_matrix_view<float, int64_t, raft::row_major>> distances =    \
+        std::nullopt;                                                                         \
+      cuvs::neighbors::nn_descent::index<IdxT> idx{                                           \
+        handle, graph.value(), distances, params.metric};                                     \
+      cuvs::neighbors::nn_descent::build<DataT, IdxT>(handle, params, dataset, idx);          \
+      return idx;                                                                             \
+    }                                                                                         \
+  }                                                                                           \
+                                                                                              \
+  auto build(raft::resources const& handle,                                                   \
+             const cuvs::neighbors::nn_descent::index_params& params,                         \
+             raft::host_matrix_view<const DataT, int64_t, raft::row_major> dataset,           \
+             std::optional<raft::host_matrix_view<uint32_t, int64_t, raft::row_major>> graph) \
+    -> cuvs::neighbors::nn_descent::index<IdxT>                                               \
+  {                                                                                           \
+    if (!graph.has_value()) {                                                                 \
+      return cuvs::neighbors::nn_descent::build<DataT, IdxT>(handle, params, dataset);        \
+    } else {                                                                                  \
+      std::optional<raft::device_matrix_view<float, int64_t, raft::row_major>> distances =    \
+        std::nullopt;                                                                         \
+      cuvs::neighbors::nn_descent::index<IdxT> idx{                                           \
+        handle, graph.value(), distances, params.metric};                                     \
+      cuvs::neighbors::nn_descent::build<DataT, IdxT>(handle, params, dataset, idx);          \
+      return idx;                                                                             \
+    }                                                                                         \
+  }                                                                                           \
+                                                                                              \
+  auto build(                                                                                 \
+    raft::resources const& handle,                                                            \
+    const cuvs::neighbors::nn_descent::index_params& params,                                  \
+    cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t> dataset,                         \
+    std::optional<cuvs::neighbors::device_bbq_dataset_view<DataT, int64_t>> dataset_query,    \
+    std::optional<raft::host_matrix_view<uint32_t, int64_t, raft::row_major>> graph)          \
+    -> cuvs::neighbors::nn_descent::index<IdxT>                                               \
+  {                                                                                           \
+    if (!graph.has_value()) {                                                                 \
+      return cuvs::neighbors::nn_descent::build<DataT, IdxT>(                                 \
+        handle, params, dataset, dataset_query);                                              \
+    } else {                                                                                  \
+      std::optional<raft::device_matrix_view<float, int64_t, raft::row_major>> distances =    \
+        std::nullopt;                                                                         \
+      cuvs::neighbors::nn_descent::index<IdxT> idx{                                           \
+        handle, graph.value(), distances, params.metric};                                     \
+      cuvs::neighbors::nn_descent::build<DataT, IdxT>(                                        \
+        handle, params, dataset, dataset_query, idx);                                         \
+      return idx;                                                                             \
+    }                                                                                         \
+  }
+
+CUVS_INST_NN_DESCENT(float, uint32_t);
+CUVS_INST_NN_DESCENT(half, uint32_t);
+CUVS_INST_NN_DESCENT(int8_t, uint32_t);
+CUVS_INST_NN_DESCENT(uint8_t, uint32_t);
+
+#undef CUVS_INST_NN_DESCENT
+
+}  // namespace cuvs::neighbors::nn_descent
+
 #include <neighbors/detail/cagra/compute_distance_inst.inl>

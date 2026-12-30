@@ -1950,6 +1950,94 @@ CUVS_EXPORT cudaError_t launch_any_non_finite_float(cudaStream_t stream,
 
 }  // namespace cuvs::neighbors::cagra::detail
 
+namespace cuvs::neighbors::nn_descent::detail {
+namespace {
+
+constexpr int kNndWarpSize = 32;
+
+template <typename Data_t>
+__global__ void compute_l2_norms_helper_kernel(const Data_t* data, int dim, float* l2_norms)
+{
+  using WarpReduce = cub::WarpReduce<float>;
+  __shared__ typename WarpReduce::TempStorage temp_storage;
+  const size_t row     = blockIdx.x;
+  const int lane_id    = threadIdx.x & (kNndWarpSize - 1);
+  const Data_t* rowptr = data + row * static_cast<size_t>(dim);
+
+  float part = 0.0f;
+  for (int idx = lane_id; idx < dim; idx += kNndWarpSize) {
+    float v = static_cast<float>(rowptr[idx]);
+    part    = fmaf(v, v, part);
+  }
+  part = WarpReduce(temp_storage).Sum(part);
+  if (lane_id == 0) { l2_norms[row] = part; }
+}
+
+}  // namespace
+
+CUVS_EXPORT void check_nn_descent_wmma_arch()
+{
+  cudaFuncAttributes attr{};
+  RAFT_CUDA_TRY(cudaFuncGetAttributes(
+    &attr, reinterpret_cast<const void*>(compute_l2_norms_helper_kernel<float>)));
+  if (attr.ptxVersion < 70) { THROW("NN_DESCENT cannot be run for __CUDA_ARCH__ < 700"); }
+}
+
+template <typename Data_t>
+CUVS_EXPORT void launch_compute_l2_norms(
+  cudaStream_t stream, size_t nrow, const Data_t* data, int dim, float* l2_norms)
+{
+  if (nrow == 0) { return; }
+  compute_l2_norms_helper_kernel<Data_t><<<nrow, kNndWarpSize, 0, stream>>>(data, dim, l2_norms);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+template CUVS_EXPORT void launch_compute_l2_norms<float>(
+  cudaStream_t, size_t, const float*, int, float*);
+template CUVS_EXPORT void launch_compute_l2_norms<half>(
+  cudaStream_t, size_t, const half*, int, float*);
+template CUVS_EXPORT void launch_compute_l2_norms<int8_t>(
+  cudaStream_t, size_t, const int8_t*, int, float*);
+template CUVS_EXPORT void launch_compute_l2_norms<uint8_t>(
+  cudaStream_t, size_t, const uint8_t*, int, float*);
+
+CUVS_EXPORT void launch_nn_descent_fill_int(cudaStream_t stream, int* dst, size_t n, int val)
+{
+  if (n == 0) { return; }
+  cuvs::core::detail::shared_ops::fill_i32(dst, n, val, stream);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+CUVS_EXPORT void launch_nn_descent_fill_float(cudaStream_t stream, float* dst, size_t n, float val)
+{
+  if (n == 0) { return; }
+  cuvs::core::detail::shared_ops::fill_f32(dst, n, val, stream);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+CUVS_EXPORT void launch_nn_descent_postprocess_dist(cudaStream_t stream,
+                                                    float* dists,
+                                                    size_t n,
+                                                    bool do_sqrt)
+{
+  if (n == 0) { return; }
+  cuvs::core::detail::shared_ops::postprocess_distances_f32(
+    dists, dists, n, do_sqrt, do_sqrt ? 1.0f : -1.0f, stream);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+CUVS_EXPORT void launch_convert_copy_f32_to_f16(cudaStream_t stream,
+                                                const float* src,
+                                                half* dst,
+                                                size_t n)
+{
+  if (n == 0) { return; }
+  cuvs::core::detail::shared_ops::cast_f32_to_f16(dst, src, n, stream);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+}
+
+}  // namespace cuvs::neighbors::nn_descent::detail
+
 // ---------------------------------------------------------------------------
 // Neighbors IVF / Brute-Force Thrust entry points
 // ---------------------------------------------------------------------------

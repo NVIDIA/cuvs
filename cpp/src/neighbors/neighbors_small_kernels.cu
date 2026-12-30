@@ -1034,3 +1034,56 @@ CUVS_INST_PACK_HNSWLIB_ROWS(uint8_t);
 #undef CUVS_INST_PACK_HNSWLIB_ROWS
 
 }  // namespace cuvs::neighbors::cagra::detail
+
+namespace cuvs::neighbors::nn_descent::detail {
+
+namespace {
+
+constexpr int kWarpSize = 32;
+
+__global__ void add_rev_edges_int_kernel(const int* graph,
+                                         int* rev_graph,
+                                         int num_samples,
+                                         int2* list_sizes)
+{
+  const size_t list_id = blockIdx.x;
+  const int2 list_size = list_sizes[list_id];
+
+  for (int idx = threadIdx.x; idx < list_size.x; idx += blockDim.x) {
+    const int rev_list_id = graph[list_id * num_samples + idx];
+    if (rev_list_id == std::numeric_limits<int>::max()) { continue; }
+    const int idx_in_rev_list = atomicAdd(&list_sizes[rev_list_id].y, 1);
+    if (idx_in_rev_list >= num_samples) {
+      atomicExch(&list_sizes[rev_list_id].y, num_samples);
+    } else {
+      rev_graph[static_cast<size_t>(rev_list_id) * num_samples + idx_in_rev_list] =
+        static_cast<int>(list_id);
+    }
+  }
+}
+
+inline void check_nnd_cuda(cudaError_t err)
+{
+#ifndef __CUDA_ARCH__
+  RAFT_CUDA_TRY(err);
+#else
+  (void)err;
+#endif
+}
+
+}  // namespace
+
+CUVS_EXPORT void launch_add_rev_edges_int(cudaStream_t stream,
+                                          size_t nrow,
+                                          const int* graph,
+                                          int* rev_graph,
+                                          int num_samples,
+                                          int2* list_sizes)
+{
+  if (nrow == 0) { return; }
+  add_rev_edges_int_kernel<<<nrow, kWarpSize, 0, stream>>>(
+    graph, rev_graph, num_samples, list_sizes);
+  check_nnd_cuda(cudaPeekAtLastError());
+}
+
+}  // namespace cuvs::neighbors::nn_descent::detail
