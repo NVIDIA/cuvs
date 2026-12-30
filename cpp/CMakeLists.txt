@@ -42,6 +42,10 @@ set(CMAKE_INSTALL_MESSAGE LAZY)
 # Disable C++20 module scanning (not using modules, just C++20 features)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
+# Decouple downstream target object compiles (e.g. cuvs_c, tests) from waiting on cuvs link
+# dependencies such as cuTile/JIT-LTO codegen; headers are configured at CMake time.
+set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+
 # Write the version header
 rapids_cmake_write_version_file(include/cuvs/version_config.h)
 
@@ -59,6 +63,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_SHARED_LIBS "Build cuvs shared libraries" ON)
 option(BUILD_TESTS "Build cuvs unit-tests" ON)
+option(BUILD_C_TESTS "Build cuvs_c unit-tests" ${BUILD_TESTS})
 option(BUILD_C_LIBRARY "Build cuVS C API library" ON)
 option(BUILD_CUVS_BENCH "Build cuVS ann benchmarks" OFF)
 option(BUILD_CAGRA_HNSWLIB "Build CAGRA+hnswlib interface" ON)
@@ -88,11 +93,13 @@ option(CUVS_RAFT_CLONE_ON_PIN "Explicitly clone RAFT branch when pinned to non-f
 if(BUILD_CPU_ONLY)
   set(BUILD_SHARED_LIBS OFF)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
   set(INSTALL_CPP_HEADERS OFF)
 elseif(NOT BUILD_SHARED_LIBS)
   set(BUILD_TESTS OFF)
+  set(BUILD_C_TESTS OFF)
   set(BUILD_C_LIBRARY OFF)
   set(BUILD_CAGRA_HNSWLIB OFF)
 endif()
@@ -175,7 +182,7 @@ endif()
 
 if(NOT DISABLE_OPENMP)
   rapids_find_package(
-    OpenMP REQUIRED
+    OpenMP REQUIRED COMPONENTS CXX
     BUILD_EXPORT_SET cuvs-exports
     INSTALL_EXPORT_SET cuvs-exports
   )
