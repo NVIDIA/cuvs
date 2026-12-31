@@ -671,7 +671,8 @@ void ivfpq_search_worker(raft::resources const& handle,
                                      n_queries,
                                      n_probes,
                                      topK,
-                                     stream);
+                                     stream,
+                                     distances);
 }
 
 /**
@@ -933,7 +934,8 @@ inline void search(raft::resources const& handle,
 
   uint32_t max_samples = 0;
   {
-    IdxT ms = raft::Pow2<128>::roundUp(index.accum_sorted_sizes()(n_probes));
+    // Non-fused select_k requires at least k columns, even for short lists.
+    IdxT ms = raft::Pow2<128>::roundUp(std::max<IdxT>(index.accum_sorted_sizes()(n_probes), k));
     RAFT_EXPECTS(ms <= IdxT(std::numeric_limits<uint32_t>::max()),
                  "The maximum sample size is too big.");
     max_samples = ms;
