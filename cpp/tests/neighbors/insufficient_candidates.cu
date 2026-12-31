@@ -97,4 +97,31 @@ TEST_F(IvfShortList, MaskedOffsetsAreNotDatabaseIds)
   check(pq, ivf_pq::search_params{});
 }
 
+TEST_F(IvfShortList, PqTopKExceedsAlignedProbeWidth)
+{
+  ivf_pq::index_params params;
+  params.n_lists = 8;
+  params.pq_dim  = 8;
+  auto index     = ivf_pq::build(res, params, raft::make_const_mdspan(data.view()));
+  ivf_pq::search_params sp;
+  sp.n_probes = 1;
+  ASSERT_LE(index.accum_sorted_sizes()(sp.n_probes), 256);
+  auto q       = raft::make_device_matrix_view<const float, int64_t>(data.data_handle(), 1, dim);
+  auto collect = [&](int k) {
+    auto ids    = raft::make_device_matrix<int64_t, int64_t>(res, 1, k);
+    auto scores = raft::make_device_matrix<float, int64_t>(res, 1, k);
+    ivf_pq::search(res, sp, index, q, ids.view(), scores.view());
+    std::vector<int64_t> result(k);
+    raft::update_host(
+      result.data(), ids.data_handle(), result.size(), raft::resource::get_cuda_stream(res));
+    raft::resource::sync_stream(res);
+    std::erase(result, std::numeric_limits<int64_t>::max());
+    std::sort(result.begin(), result.end());
+    return result;
+  };
+  const auto reference = collect(256);
+  ASSERT_FALSE(reference.empty());
+  EXPECT_EQ(collect(519), reference);
+}
+
 }  // namespace cuvs::neighbors
