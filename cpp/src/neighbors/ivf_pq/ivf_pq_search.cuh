@@ -671,7 +671,8 @@ void ivfpq_search_worker(raft::resources const& handle,
                                      n_queries,
                                      n_probes,
                                      topK,
-                                     stream);
+                                     stream,
+                                     distances);
 }
 
 /**

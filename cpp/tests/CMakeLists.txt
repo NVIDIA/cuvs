@@ -120,6 +120,7 @@ ConfigureTest(
        neighbors/brute_force_update.cu
        neighbors/sparse_stream.cu
        neighbors/brute_force_prefiltered.cu
+       neighbors/insufficient_candidates.cu
        neighbors/sparse_brute_force.cu
        neighbors/refine.cu
        neighbors/distance_nn.cu

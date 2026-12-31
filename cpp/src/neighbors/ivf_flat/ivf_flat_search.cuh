@@ -321,7 +321,8 @@ void search_impl(raft::resources const& handle,
                                      n_queries,
                                      n_probes,
                                      k,
-                                     stream);
+                                     stream,
+                                     distances);
 }
 
 /** See cuvs::neighbors::ivf_flat::search docs */

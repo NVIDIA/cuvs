@@ -922,6 +922,22 @@ void brute_force_search_filtered(
                                               filter_data,
                                               raft::identity_op(),
                                               filter_type);
+
+    // Masking changes scores but keeps the original row IDs. When a row has
+    // fewer than k matches, select_k can still pick masked entries.
+    if (neighbors.size() != 0 && (!n_pass || *n_pass < k)) {
+      const auto mask = std::visit(
+        [](const auto& view) -> cuvs::core::bitset_view<BitsT, IdxT> { return view; }, *filter_view);
+      const IdxT stride = n_pass ? 0 : n_dataset;
+      auto ids          = neighbors.data_handle();
+      raft::linalg::map_offset(
+        res, raft::make_device_vector_view(ids, n_queries * k), [=] __device__(IdxT i) {
+          const auto id = ids[i];
+          return id >= 0 && id < n_dataset && mask.test((i / k) * stride + id)
+                   ? id
+                   : static_cast<IdxT>(-1);
+        });
+    }
   } else {
     // masked_matmul fills the CSR structure from the mask itself, so it is left uninitialized
     // here; converting first would only run the same conversion twice.

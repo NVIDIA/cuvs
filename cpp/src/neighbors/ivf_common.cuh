@@ -122,13 +122,20 @@ __launch_bounds__(BlockDim) RAFT_KERNEL
                                const uint32_t* chunk_indices,      // [n_queries, n_probes]
                                uint32_t n_queries,
                                uint32_t n_probes,
-                               uint32_t topk)
+                               uint32_t topk,
+                               const float* distances)
 {
   static_assert(!raft::is_narrowing_v<uint32_t, IdxT>,
                 "IdxT must be able to represent all values of uint32_t");
   const uint64_t i        = threadIdx.x + BlockDim * uint64_t(blockIdx.x);
   const uint32_t query_ix = i / uint64_t(topk);
   if (query_ix >= n_queries) { return; }
+  // Masked or missing candidates can carry an in-range list offset. Never
+  // translate their dummy scores into real database IDs.
+  if (distances != nullptr && !isfinite(distances[i])) {
+    neighbors_out[i] = kOutOfBoundsRecord<IdxT>;
+    return;
+  }
   const uint32_t k = i % uint64_t(topk);
   neighbors_in += query_ix * topk;
   neighbors_out += query_ix * topk;
@@ -157,7 +164,8 @@ void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, to
                            uint32_t n_queries,
                            uint32_t n_probes,
                            uint32_t topk,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           const float* distances = nullptr)
 {
   constexpr int kPNThreads = 256;
   const int pn_blocks      = raft::div_rounding_up_unsafe<size_t>(n_queries * topk, kPNThreads);
@@ -169,7 +177,8 @@ void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, to
                                                  chunk_indices,
                                                  n_queries,
                                                  n_probes,
-                                                 topk);
+                                                 topk,
+                                                 distances);
 }
 
 /**
