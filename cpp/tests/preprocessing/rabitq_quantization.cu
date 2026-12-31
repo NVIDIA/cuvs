@@ -587,6 +587,9 @@ const std::vector<RabitqQuantizationInputs> generate_inputs_narrow()
   inputs.insert(inputs.end(), fht_960.begin(), fht_960.end());
   inputs.insert(inputs.end(), matmul_960.begin(), matmul_960.end());
   inputs.insert(inputs.end(), slow.begin(), slow.end());
+  // Fast INT8 at the single-warp cutoff and just above it.
+  inputs.push_back({1000, 256, rotator_kind::fht_kac, 7u, true});
+  inputs.push_back({1000, 288, rotator_kind::fht_kac, 7u, true});
   return inputs;
 }
 

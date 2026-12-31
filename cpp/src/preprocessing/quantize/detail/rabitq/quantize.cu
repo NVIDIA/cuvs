@@ -294,12 +294,17 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
 // ---------------------------------------------------------------------------
 // Launcher + free-function entry points.
 // ---------------------------------------------------------------------------
-// Keys the shared-memory state per kernel. Both output modes have the same signature but not the
-// same static shared memory, so one must not be raised to the other's limit.
-template <typename CodeT, bool kFullFactors>
+// Each kernel specialization has its own static shared memory and launch limit.
+template <typename CodeT, bool kFullFactors, int kBlockSize>
 struct quantize_smem_key {};
 
-template <typename CodeT>
+// Both output modes must reduce each row in the same order to emit identical codes.
+static bool use_single_warp(int64_t padded_dim, size_t ex_bits, bool use_fast)
+{
+  return use_fast && ex_bits == 7 && padded_dim <= 256;
+}
+
+template <typename CodeT, int block = 256>
 static void launch_quantize_fused(cudaStream_t stream,
                                   const float* d_residual,
                                   size_t N,
@@ -314,7 +319,6 @@ static void launch_quantize_fused(cudaStream_t stream,
                                   float* d_delta,
                                   float* d_vl)
 {
-  constexpr int block  = 256;
   int iN               = static_cast<int>(N);
   int iD               = static_cast<int>(padded_dim);
   int iB               = static_cast<int>(ex_bits);
@@ -325,7 +329,8 @@ static void launch_quantize_fused(cudaStream_t stream,
   auto kernel         = &sa_quantize_fused_kernel<CodeT, block, false>;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<quantize_smem_key<CodeT, false>>(
+  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<
+    quantize_smem_key<CodeT, false, block>>(
     static_cast<std::uint32_t>(q_smem),
     [&]() {
       kernel<<<iN, block, q_smem, stream>>>(d_residual,
@@ -388,22 +393,25 @@ void quantize_fused_on_residuals(
   int coarse_samples,
   int fine_samples)
 {
-  launch_quantize_fused(stream,
-                        residuals.data_handle(),
-                        static_cast<size_t>(residuals.extent(0)),
-                        static_cast<uint32_t>(residuals.extent(1)),
-                        ex_bits,
-                        const_scaling_factor,
-                        use_fast,
-                        delta_mode,
-                        coarse_samples,
-                        fine_samples,
-                        codes.data_handle(),
-                        delta.data_handle(),
-                        vl.data_handle());
+  auto const launch = use_single_warp(residuals.extent(1), ex_bits, use_fast)
+                        ? launch_quantize_fused<uint8_t, 32>
+                        : launch_quantize_fused<uint8_t>;
+  launch(stream,
+         residuals.data_handle(),
+         static_cast<size_t>(residuals.extent(0)),
+         static_cast<uint32_t>(residuals.extent(1)),
+         ex_bits,
+         const_scaling_factor,
+         use_fast,
+         delta_mode,
+         coarse_samples,
+         fine_samples,
+         codes.data_handle(),
+         delta.data_handle(),
+         vl.data_handle());
 }
 
-template <typename CodeT>
+template <typename CodeT, int block = 256>
 static void launch_quantize_full(cudaStream_t stream,
                                  const float* d_residual,
                                  const float* d_centroid,
@@ -417,7 +425,6 @@ static void launch_quantize_full(cudaStream_t stream,
                                  CodeT* d_total_code,
                                  float* d_factors)
 {
-  constexpr int block  = 256;
   int iN               = static_cast<int>(N);
   int iD               = static_cast<int>(padded_dim);
   int iB               = static_cast<int>(ex_bits);
@@ -428,7 +435,8 @@ static void launch_quantize_full(cudaStream_t stream,
   auto kernel         = &sa_quantize_fused_kernel<CodeT, block, true>;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<quantize_smem_key<CodeT, true>>(
+  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<
+    quantize_smem_key<CodeT, true, block>>(
     static_cast<std::uint32_t>(q_smem),
     [&]() {
       kernel<<<iN, block, q_smem, stream>>>(d_residual,
@@ -488,18 +496,21 @@ void quantize_full_on_residuals(
   int coarse_samples,
   int fine_samples)
 {
-  launch_quantize_full(stream,
-                       residuals.data_handle(),
-                       centroid.data_handle(),
-                       static_cast<size_t>(residuals.extent(0)),
-                       static_cast<uint32_t>(residuals.extent(1)),
-                       ex_bits,
-                       const_scaling_factor,
-                       use_fast,
-                       coarse_samples,
-                       fine_samples,
-                       codes.data_handle(),
-                       factors.data_handle());
+  auto const launch = use_single_warp(residuals.extent(1), ex_bits, use_fast)
+                        ? launch_quantize_full<uint8_t, 32>
+                        : launch_quantize_full<uint8_t>;
+  launch(stream,
+         residuals.data_handle(),
+         centroid.data_handle(),
+         static_cast<size_t>(residuals.extent(0)),
+         static_cast<uint32_t>(residuals.extent(1)),
+         ex_bits,
+         const_scaling_factor,
+         use_fast,
+         coarse_samples,
+         fine_samples,
+         codes.data_handle(),
+         factors.data_handle());
 }
 
 }  // namespace cuvs::preprocessing::quantize::rabitq::detail
