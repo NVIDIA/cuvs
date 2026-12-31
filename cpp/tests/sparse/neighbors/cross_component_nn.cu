@@ -921,7 +921,17 @@ const std::vector<ConnectComponentsMutualReachabilityInputs<float, int>> mr_fix_
     2, 2, 2, 0, 3, 2, 2, 0},
    {55, 271, 343, 387, 426, 453},
    {453, 426, 387, 343, 271, 55},
-   {11.9664, 3.70991, 9.43943, 9.43943, 3.70991, 11.9664}}};
+   {11.9664, 3.70991, 9.43943, 9.43943, 3.70991, 11.9664}},
+  // Two components of 11 points on a line, so the second one is a batch of its own. Points 0 to 9
+  // have a large core distance, which must not be used for points 11 to 21.
+  {22,
+   1,
+   {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30},
+   {50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+   {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+   {10, 11},
+   {11, 10},
+   {10, 10}}};
 
 typedef ConnectComponentsEdgesTest<int, float> ConnectComponentsEdgesTestF_Int;
 TEST_P(ConnectComponentsEdgesTestF_Int, Result) { EXPECT_TRUE(true); }
