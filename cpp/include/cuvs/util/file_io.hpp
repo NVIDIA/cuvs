@@ -11,6 +11,7 @@
 #include <cuvs/util/numpy_dtype.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <istream>
 #include <limits.h>
@@ -271,6 +272,158 @@ class file_descriptor {
  private:
   int fd_;
   std::string path_;
+};
+
+/** @brief Shape and data offset of a cuvs-bench binary vector file (see read_bin_file_header). */
+struct bin_file_header {
+  uint64_t n_rows      = 0;
+  uint64_t n_cols      = 0;
+  uint64_t data_offset = 0;  ///< 8 (uint32 header) or 16 (uint64 header)
+};
+
+/**
+ * @brief Parse the header of a cuvs-bench binary vector file (`.fbin`, `.f16bin`, `.hbin`, ...).
+ *
+ * The file is `[n_rows, n_cols]` followed by `n_rows * n_cols` row-major elements. The header is
+ * either two uint32 values (8 bytes) or two uint64 values (16 bytes, for files past UINT32_MAX
+ * rows); the two are told apart by the file size, `data_offset + n_rows * n_cols * element_size`,
+ * as cuvs-bench does. The element type is not stored: the size check catches most mismatches.
+ *
+ * @param[in] path the file
+ * @param[in] element_size bytes per element (4 for `.fbin`, 2 for `.f16bin` / `.hbin`)
+ * @return the shape and the byte offset of the first row
+ */
+auto read_bin_file_header(const std::string& path, size_t element_size) -> bin_file_header;
+
+/**
+ * @brief Positional gather of fixed-size records from one file, for many small reads.
+ *
+ * The file holds `n_records` records of `record_bytes` bytes, contiguous from byte `offset` on (a
+ * region of the file: it may hold other data before and after). The reader opens the file once,
+ * read-only (`O_CLOEXEC`), checks that it is long enough (at least `offset + n_records *
+ * record_bytes` bytes) and keeps the descriptor for its lifetime; with `direct_io` it also opens an
+ * `O_DIRECT` descriptor of the same file (checked to be the same inode) so that reads bypass the
+ * page cache, and falls back to buffered reads where the file system does not support it. Buffered
+ * reads go through descriptors of their own, one per thread of the reader's team (`io_threads` of
+ * them, opened together on the first buffered read, with `O_NOATIME` where the file's owner or
+ * `CAP_FOWNER` allows it): threads that read through one shared open file contend on its reference
+ * count and access time. Each is a new open file on the reader's inode (through `/proc/self/fd`,
+ * so a reader keeps reading the file it opened when its path is replaced or unlinked; by path,
+ * checked to be the same inode, where `/proc` is not mounted). A team of one opens none, and a
+ * reader opens fewer when the process is near its limit of open descriptors (`RLIMIT_NOFILE`): it
+ * leaves max(256, a quarter of the limit) free, and the threads past that share its descriptor.
+ * Buffered reads go without readahead (`POSIX_FADV_RANDOM` on every descriptor): a read reads only
+ * its pages.
+ *
+ * A gather is planned on the host (`make_plan`: the sorted, unique record ids coalesced into
+ * 4 KiB-aligned extents) and executed into a host staging buffer (`read`), typically pinned memory
+ * that is then copied to the device. Extents (split into reads of at most 1 MiB) are read in
+ * parallel with positional reads by the reader's team: the calling thread and `io_threads - 1`
+ * threads of the reader's own, started on its first gather of several reads and kept until it is
+ * destroyed (a gather starts no thread; a warning is logged once if the system starts fewer). The
+ * caller reads its own gather's extents too, and blocks until its last read is done. Concurrent
+ * gathers (several host threads, or a call from inside an OpenMP region at any level) share the
+ * reader's threads: each caller reads its own extents, and the reader's threads spread over the
+ * gathers in progress, so that a small gather does not wait behind a large one. `EINTR` is retried,
+ * a short read at the end of the file (an aligned extent may extend past it) is accepted, the rest
+ * of any other short read is read again (through the page cache with `O_DIRECT`, whose positions
+ * must stay aligned), and an error or an unexpected end of file fails. All reads of a call finish
+ * before an error is rethrown, with the path, offset and length of the failed read.
+ *
+ * Reads are positional, so one reader may serve several host threads at once. Non-copyable,
+ * non-movable.
+ */
+class file_record_reader {
+ public:
+  /** Alignment of extents, staging offsets and the staging buffer. */
+  static constexpr uint64_t kAlignment = 4096;
+
+  /** A contiguous, aligned range of the file, and where it lands in the staging buffer. */
+  struct extent {
+    uint64_t file_offset    = 0;
+    uint64_t bytes          = 0;
+    uint64_t staging_offset = 0;
+  };
+  /** The extents of a gather, and the staging offset of every requested record. */
+  struct plan {
+    std::vector<extent> extents;
+    std::vector<uint64_t> record_offsets;  ///< one per requested record, in request order
+    uint64_t staging_bytes = 0;            ///< staging buffer size the plan needs
+  };
+  /** Cumulative counters (for benchmarks). */
+  struct statistics {
+    uint64_t gathers       = 0;  ///< non-empty plans executed (by `read` or `read_records`)
+    uint64_t records       = 0;  ///< records of those plans
+    uint64_t extents       = 0;  ///< extents of those plans
+    uint64_t bytes         = 0;  ///< staging bytes of those plans (the aligned extents' bytes)
+    uint64_t max_threads   = 0;  ///< the most threads that read one gather
+    uint64_t max_in_flight = 0;  ///< the most reads in flight at once
+  };
+
+  /**
+   * @param[in] path the file
+   * @param[in] offset byte offset of record 0
+   * @param[in] record_bytes bytes per record
+   * @param[in] n_records number of records; the file must have at least
+   *   `offset + n_records * record_bytes` bytes
+   * @param[in] direct_io read with `O_DIRECT` where the file system supports it (default: buffered
+   *   reads)
+   * @param[in] io_threads the most threads that read one gather: the calling thread and
+   *   `io_threads - 1` threads of the reader, shared by concurrent gathers (see default_io_threads
+   *   when 0)
+   */
+  file_record_reader(const std::string& path,
+                     uint64_t offset,
+                     uint64_t record_bytes,
+                     uint64_t n_records,
+                     bool direct_io      = false,
+                     unsigned io_threads = 0);
+  ~file_record_reader();
+
+  file_record_reader(const file_record_reader&)            = delete;
+  file_record_reader& operator=(const file_record_reader&) = delete;
+  file_record_reader(file_record_reader&&)                 = delete;
+  file_record_reader& operator=(file_record_reader&&)      = delete;
+
+  /**
+   * The default number of threads that read one gather: four times the hardware threads, between
+   * 16 and 64. A drive serves small random reads at its rate only with many in flight (one per
+   * thread), and bursts above its sustained rate after idle periods need more: on a 16-thread host
+   * with an NVMe drive (sustained about 2.6e5 reads of 4 KiB per second, bursts of about 3.8e5),
+   * one search of 128 queries with 1.5 KiB rows (20,500 rows) read its rows at 2.3e5 / 3.1e5 /
+   * 3.25e5 per second with 32 / 64 / 128 threads.
+   */
+  [[nodiscard]] static auto default_io_threads() noexcept -> unsigned;
+
+  /** The file's path, as given. */
+  [[nodiscard]] auto path() const noexcept -> const std::string&;
+  /** Whether reads bypass the page cache (`O_DIRECT`). */
+  [[nodiscard]] auto direct_io() const noexcept -> bool;
+  /** Bytes per record. */
+  [[nodiscard]] auto record_bytes() const noexcept -> uint64_t;
+  /** Number of records. */
+  [[nodiscard]] auto n_records() const noexcept -> uint64_t;
+  /** The most threads that read one gather (the caller and the reader's `io_threads - 1`). */
+  [[nodiscard]] auto io_threads() const noexcept -> unsigned;
+
+  /**
+   * Plan the gather of records `ids` [n], which must be sorted, unique and in [0, n_records):
+   * every record's byte range rounded out to kAlignment, overlapping or adjacent ranges merged.
+   */
+  [[nodiscard]] auto make_plan(const int64_t* ids, size_t n) const -> plan;
+  /**
+   * Execute a plan into `staging` (host memory, kAlignment-aligned, at least `p.staging_bytes`).
+   * Record `i` of the plan is then at `staging + p.record_offsets[i]`.
+   */
+  void read(const plan& p, void* staging) const;
+  /** Read records `ids` [n] (sorted, unique) into `dst` [n * record_bytes] (host memory). */
+  void read_records(const int64_t* ids, size_t n, void* dst) const;
+  /** The counters since the reader was opened. */
+  [[nodiscard]] auto stats() const noexcept -> statistics;
+
+ private:
+  class impl;
+  std::unique_ptr<impl> impl_;
 };
 
 /**

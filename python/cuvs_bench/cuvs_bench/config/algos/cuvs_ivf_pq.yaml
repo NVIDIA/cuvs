@@ -51,3 +51,35 @@ groups:
       internalDistanceDtype: ["float"]
       smemLutDtype: ["half"]
       refine_ratio: [1]
+  # Range search (--range-radius) through the top-k path: search the `topk`
+  # nearest candidates, optionally re-score them exactly against the dataset
+  # rows (`refine`, fp32 on the GPU, timed with the search), keep those within
+  # the radius.
+  range_topk:
+    build:
+      nlist: [16384]
+      pq_dim: [96, 384]
+      pq_bits: [8]
+      ratio: [10]
+      niter: [20]
+    search:
+      nprobe: [128, 512]
+      internalDistanceDtype: ["float"]
+      smemLutDtype: ["float"]
+      topk: [4096, 65536, 262144]
+      refine: [false, true]
+  # The top-k path at topk = 1, 10 and 100 times the tuning queries' median answer size
+  # (`median_x<N>`, resolved at run time): a baseline of the range searches' result cap.
+  range_topk_cap:
+    build:
+      nlist: [16384]
+      pq_dim: [96]
+      pq_bits: [8]
+      ratio: [10]
+      niter: [20]
+    search:
+      nprobe: [512]
+      internalDistanceDtype: ["float"]
+      smemLutDtype: ["float"]
+      topk: [median_x1, median_x10, median_x100]
+      refine: [true]

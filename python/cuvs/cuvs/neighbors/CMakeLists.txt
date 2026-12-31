@@ -1,14 +1,16 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 #
 add_subdirectory(brute_force)
 add_subdirectory(cagra)
 add_subdirectory(hnsw)
+add_subdirectory(range_calibration)
 add_subdirectory(ivf_flat)
 add_subdirectory(ivf_pq)
+add_subdirectory(ivf_rabitq)
 add_subdirectory(ivf_sq)
 add_subdirectory(filters)
 add_subdirectory(nn_descent)

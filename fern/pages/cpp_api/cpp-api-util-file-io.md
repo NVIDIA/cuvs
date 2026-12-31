@@ -37,6 +37,111 @@ Manages file descriptor lifecycle with automatic cleanup. Used to own the lifeti
 class file_descriptor;
 ```
 
+<a id="util-bin-file-header"></a>
+### util::bin_file_header
+
+Shape and data offset of a cuvs-bench binary vector file (see read_bin_file_header).
+
+```cpp
+struct bin_file_header {
+  uint64_t n_rows;
+  uint64_t n_cols;
+  uint64_t data_offset;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `n_rows` | `uint64_t` |  |
+| `n_cols` | `uint64_t` |  |
+| `data_offset` | `uint64_t` |  |
+
+<a id="util-file-record-reader"></a>
+### util::file_record_reader
+
+Positional gather of fixed-size records from one file, for many small reads.
+
+The file holds `n_records` records of `record_bytes` bytes, contiguous from byte `offset` on (a region of the file: it may hold other data before and after). The reader opens the file once, read-only (`O_CLOEXEC`), checks that it is long enough (at least `offset + n_records * record_bytes` bytes) and keeps the descriptor for its lifetime; with `direct_io` it also opens an `O_DIRECT` descriptor of the same file (checked to be the same inode) so that reads bypass the page cache, and falls back to buffered reads where the file system does not support it. Buffered reads go through descriptors of their own, one per thread of the reader's team (`io_threads` of them, opened together on the first buffered read, with `O_NOATIME` where the file's owner or `CAP_FOWNER` allows it): threads that read through one shared open file contend on its reference count and access time. Each is a new open file on the reader's inode (through `/proc/self/fd`, so a reader keeps reading the file it opened when its path is replaced or unlinked; by path, checked to be the same inode, where `/proc` is not mounted). A team of one opens none, and a reader opens fewer when the process is near its limit of open descriptors (`RLIMIT_NOFILE`): it leaves max(256, a quarter of the limit) free, and the threads past that share its descriptor. Buffered reads go without readahead (`POSIX_FADV_RANDOM` on every descriptor): a read reads only its pages.
+
+A gather is planned on the host (`make_plan`: the sorted, unique record ids coalesced into 4 KiB-aligned extents) and executed into a host staging buffer (`read`), typically pinned memory that is then copied to the device. Extents (split into reads of at most 1 MiB) are read in parallel with positional reads by the reader's team: the calling thread and `io_threads - 1` threads of the reader's own, started on its first gather of several reads and kept until it is destroyed (a gather starts no thread; a warning is logged once if the system starts fewer). The caller reads its own gather's extents too, and blocks until its last read is done. Concurrent gathers (several host threads, or a call from inside an OpenMP region at any level) share the reader's threads: each caller reads its own extents, and the reader's threads spread over the gathers in progress, so that a small gather does not wait behind a large one. `EINTR` is retried, a short read at the end of the file (an aligned extent may extend past it) is accepted, the rest of any other short read is read again (through the page cache with `O_DIRECT`, whose positions must stay aligned), and an error or an unexpected end of file fails. All reads of a call finish before an error is rethrown, with the path, offset and length of the failed read.
+
+Reads are positional, so one reader may serve several host threads at once. Non-copyable, non-movable.
+
+```cpp
+class file_record_reader;
+```
+
+<a id="util-file-record-reader-extent"></a>
+### util::file_record_reader::extent
+
+A contiguous, aligned range of the file, and where it lands in the staging buffer.
+
+```cpp
+struct extent {
+  uint64_t file_offset;
+  uint64_t bytes;
+  uint64_t staging_offset;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `file_offset` | `uint64_t` |  |
+| `bytes` | `uint64_t` |  |
+| `staging_offset` | `uint64_t` |  |
+
+<a id="util-file-record-reader-plan"></a>
+### util::file_record_reader::plan
+
+The extents of a gather, and the staging offset of every requested record.
+
+```cpp
+struct plan {
+  std::vector<extent> extents;
+  std::vector<uint64_t> record_offsets;
+  uint64_t staging_bytes;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `extents` | [`std::vector<extent>`](/api-reference/cpp-api-util-file-io#util-file-record-reader-extent) |  |
+| `record_offsets` | `std::vector<uint64_t>` |  |
+| `staging_bytes` | `uint64_t` |  |
+
+<a id="util-file-record-reader-statistics"></a>
+### util::file_record_reader::statistics
+
+Cumulative counters (for benchmarks).
+
+```cpp
+struct statistics {
+  uint64_t gathers;
+  uint64_t records;
+  uint64_t extents;
+  uint64_t bytes;
+  uint64_t max_threads;
+  uint64_t max_in_flight;
+};
+```
+
+**Fields**
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `gathers` | `uint64_t` |  |
+| `records` | `uint64_t` |  |
+| `extents` | `uint64_t` |  |
+| `bytes` | `uint64_t` |  |
+| `max_threads` | `uint64_t` |  |
+| `max_in_flight` | `uint64_t` |  |
+
 <a id="util-kvikio-file-reader"></a>
 ### util::kvikio_file_reader
 

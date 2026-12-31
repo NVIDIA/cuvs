@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -9,9 +9,11 @@ from cuvs.neighbors import (
     filters,
     ivf_flat,
     ivf_pq,
+    ivf_rabitq,
     ivf_sq,
     mg,
     nn_descent,
+    range_calibration,
     vamana,
 )
 
@@ -23,9 +25,11 @@ __all__ = [
     "filters",
     "ivf_flat",
     "ivf_pq",
+    "ivf_rabitq",
     "ivf_sq",
     "mg",
     "nn_descent",
+    "range_calibration",
     "all_neighbors",
     "refine",
     "vamana",

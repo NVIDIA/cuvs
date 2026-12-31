@@ -1,0 +1,32 @@
+name: cuvs_ivf_rabitq
+groups:
+  base:
+    build:
+      nlist: [1024, 4096, 16384]
+      bits_per_dim: [4]
+      niter: [20]
+    search:
+      nprobe: [10, 20, 50, 100, 200]
+  # Range search (--range-radius) through the top-k path (see cuvs_ivf_pq).
+  # Its distances are estimates that cannot be compared with the radius, so
+  # the candidates are always refined.
+  range_topk:
+    build:
+      nlist: [16384]
+      bits_per_dim: [4]
+      niter: [20]
+    search:
+      nprobe: [128, 512]
+      topk: [4096, 65536, 262144]
+      refine: [true]
+  # The top-k path at topk = 1, 10 and 100 times the tuning queries' median answer size
+  # (`median_x<N>`, resolved at run time): a baseline of the range searches' result cap.
+  range_topk_cap:
+    build:
+      nlist: [16384]
+      bits_per_dim: [4]
+      niter: [20]
+    search:
+      nprobe: [512]
+      topk: [median_x1, median_x10, median_x100]
+      refine: [true]

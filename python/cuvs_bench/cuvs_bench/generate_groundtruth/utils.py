@@ -30,7 +30,7 @@ def dtype_from_filename(filename):
     ext = os.path.splitext(filename)[1]
     if ext == ".fbin":
         return np.float32
-    if ext == ".hbin":
+    if ext in (".hbin", ".f16bin"):
         return np.float16
     elif ext == ".ibin":
         return np.int32

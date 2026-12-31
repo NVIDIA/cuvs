@@ -192,6 +192,21 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_FLAT_RANGE_TEST
+  PATH neighbors/ann_ivf_flat_range/test_range_detail.cu
+       neighbors/ann_ivf_flat_range/test_float.cu
+       neighbors/ann_ivf_flat_range/test_half.cu
+       neighbors/ann_ivf_flat_range/test_int8.cu
+       neighbors/ann_ivf_flat_range/test_uint8.cu
+       neighbors/ann_ivf_flat_range/test_special.cu
+       neighbors/ann_ivf_flat_range/test_range_calibration.cu
+       neighbors/ann_ivf_flat_range/test_properties.cu
+       neighbors/ann_ivf_flat_range/test_best_properties.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
   PATH neighbors/ann_ivf_binary.cu
   GPUS 1
@@ -216,6 +231,25 @@ ConfigureTest(
 ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_RABITQ_TEST
   PATH neighbors/ann_ivf_rabitq/test_float_int64_t.cu neighbors/ann_ivf_rabitq/test_exact_match.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_RABITQ_BITPLANE_TEST
+  PATH neighbors/ann_ivf_rabitq_bitplane/test_index.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_RABITQ_RANGE_TEST
+  PATH neighbors/ann_ivf_rabitq_bitplane/test_range.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_row_file.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_exact_regroup.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_range_properties.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_best_properties.cu
+       neighbors/ann_ivf_rabitq_bitplane/test_range_eta.cu
   GPUS 1
   PERCENT 100
 )
@@ -533,6 +567,42 @@ ConfigureTest(
   PATH util/file_io_test.cpp util/host_memory_test.cpp
   GPUS 1
   PERCENT 100
+)
+
+# ##################################################################################################
+# cuvs-bench helpers ###############################################################################
+# ##################################################################################################
+# The host helpers of the benchmarks' range-mode top-k path (bench/ann/src/common/range_topk.hpp)
+# with the cut they feed (bench/ann/src/cuvs/cuvs_range_topk.cuh). Header-only; the test has its own
+# main, which exits with 0 when every check passes. The headers include nlohmann/json, as the
+# benchmarks do.
+include(${CUVS_SOURCE_DIR}/cmake/thirdparty/get_nlohmann_json.cmake)
+add_executable(BENCH_RANGE_TOPK_TEST ${CUVS_SOURCE_DIR}/bench/ann/tests/range_topk_test.cu)
+target_link_libraries(
+  BENCH_RANGE_TOPK_TEST PRIVATE raft::raft nlohmann_json::nlohmann_json
+                                $<TARGET_NAME_IF_EXISTS:conda_env>
+)
+set_target_properties(
+  BENCH_RANGE_TOPK_TEST
+  PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUVS_BINARY_DIR}/gtests>"
+             INSTALL_RPATH "\$ORIGIN/../../../lib"
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             CUDA_STANDARD 20
+             CUDA_STANDARD_REQUIRED ON
+)
+target_compile_options(
+  BENCH_RANGE_TOPK_TEST
+  PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CUVS_CXX_FLAGS}>"
+          "$<$<COMPILE_LANGUAGE:CUDA>:${CUVS_CUDA_FLAGS}>"
+          "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:${CUVS_DEBUG_CUDA_FLAGS}>"
+)
+rapids_test_add(
+  NAME BENCH_RANGE_TOPK_TEST
+  COMMAND BENCH_RANGE_TOPK_TEST
+  GPUS 1
+  PERCENT 30
+  INSTALL_COMPONENT_SET testing
 )
 
 # ##################################################################################################
