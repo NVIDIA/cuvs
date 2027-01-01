@@ -148,7 +148,12 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     ASSERT_EQ(quant.params_quantizer.ex_bits, ps_.ex_bits);
     if (ps_.use_fast) {
       ASSERT_TRUE(std::isfinite(quant.const_scaling_factor));
-      ASSERT_GT(quant.const_scaling_factor, 0.0f);
+      if (ps_.ex_bits == 0) {
+        // Sign-only codes do not need a positive magnitude scale.
+        ASSERT_GE(quant.const_scaling_factor, 0.0f);
+      } else {
+        ASSERT_GT(quant.const_scaling_factor, 0.0f);
+      }
     } else {
       // Unused on the slow path; the kernel substitutes 1.0 itself.
       ASSERT_EQ(quant.const_scaling_factor, 1.0f);
@@ -503,6 +508,13 @@ class RabitqQuantizationTest : public ::testing::TestWithParam<RabitqQuantizatio
     raft::resource::sync_stream(handle_, stream_);
     auto residuals_view = raft::make_const_mdspan(residuals.view());
 
+    if (ps_.ex_bits == 0) {
+      auto h_residuals = to_host(residuals.data_handle(), len);
+      for (size_t i = 0; i < len; ++i) {
+        ASSERT_EQ(h_codes_ref[i], static_cast<CodeT>(h_residuals[i] >= 0.0f)) << " index " << i;
+      }
+    }
+
     auto codes = raft::make_device_matrix<CodeT, int64_t>(handle_, n, pd);
     auto delta = raft::make_device_vector<float, int64_t>(handle_, n);
     auto vl    = raft::make_device_vector<float, int64_t>(handle_, n);
@@ -587,8 +599,10 @@ const std::vector<RabitqQuantizationInputs> generate_inputs_narrow()
   inputs.insert(inputs.end(), fht_960.begin(), fht_960.end());
   inputs.insert(inputs.end(), matmul_960.begin(), matmul_960.end());
   inputs.insert(inputs.end(), slow.begin(), slow.end());
-  // A partial final block at the warp-per-row cutoff, then the block-per-row path.
-  inputs.push_back({1003, 256, rotator_kind::fht_kac, 7u, true});
+  // Exercise a partial final block at the cutoff for every uint8_t code width.
+  for (uint32_t ex_bits = 0; ex_bits <= 7; ++ex_bits) {
+    inputs.push_back({1003, 256, rotator_kind::fht_kac, ex_bits, true});
+  }
   inputs.push_back({1000, 288, rotator_kind::fht_kac, 7u, true});
   return inputs;
 }
