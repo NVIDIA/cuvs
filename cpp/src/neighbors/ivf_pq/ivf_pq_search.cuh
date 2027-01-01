@@ -373,6 +373,7 @@ constexpr inline auto expected_probe_coresidency(uint32_t n_clusters,
 }
 
 struct search_kernel_key {
+  cuvs::distance::DistanceType metric;
   bool manage_local_topk;
   uint32_t locality_hint;
   double preferred_shmem_carveout;
@@ -386,7 +387,8 @@ struct search_kernel_key {
 
 inline auto operator==(const search_kernel_key& a, const search_kernel_key& b) -> bool
 {
-  return a.manage_local_topk == b.manage_local_topk && a.locality_hint == b.locality_hint &&
+  return a.metric == b.metric && a.manage_local_topk == b.manage_local_topk &&
+         a.locality_hint == b.locality_hint &&
          a.preferred_shmem_carveout == b.preferred_shmem_carveout && a.pq_bits == b.pq_bits &&
          a.pq_dim == b.pq_dim && a.precomp_data_count == b.precomp_data_count &&
          a.n_queries == b.n_queries && a.n_probes == b.n_probes && a.topk == b.topk;
@@ -560,7 +562,8 @@ void ivfpq_search_worker(raft::resources const& handle,
   }
 
   selected<ScoreT, LutT> search_instance;
-  search_kernel_key search_key{manage_local_topk,
+  search_kernel_key search_key{index.metric(),
+                               manage_local_topk,
                                coresidency,
                                preferred_shmem_carveout,
                                index.pq_bits(),
