@@ -14,7 +14,8 @@
 #include "../topk_by_radix.cuh"
 #include "../utils.hpp"
 
-#include <raft/core/operators.hpp>      // For raft::shfl_xor
+#include <raft/core/operators.hpp>  // For raft::shfl_xor
+#include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/integer_utils.hpp>  // For raft::round_up_safe
 #include <raft/util/pow2_utils.cuh>
 
@@ -111,9 +112,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   extern __shared__ uint8_t smem[];
 
   // Layout of result_buffer
-  const auto result_buffer_size    = internal_topk + (search_width * graph_degree);
-  const auto result_buffer_size_32 = raft::round_up_safe<uint32_t>(result_buffer_size, 32);
-  const auto small_hash_size       = hashmap::get_size(small_hash_bitlen);
+  const auto result_buffer_size = internal_topk + (search_width * graph_degree);
+  const auto result_buffer_size_padded =
+    raft::round_up_safe<uint32_t>(result_buffer_size, raft::WarpSize);
+  const auto small_hash_size = hashmap::get_size(small_hash_bitlen);
 
   // Get dim and smem_ws_size directly from base descriptor
   uint32_t dim                   = dataset_desc->args.dim;
@@ -125,9 +127,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   auto* __restrict__ result_indices_buffer =
     reinterpret_cast<IndexT*>(smem + smem_ws_size_in_bytes);
   auto* __restrict__ result_distances_buffer =
-    reinterpret_cast<DistanceT*>(result_indices_buffer + result_buffer_size_32);
+    reinterpret_cast<DistanceT*>(result_indices_buffer + result_buffer_size_padded);
   auto* __restrict__ visited_hash_buffer =
-    reinterpret_cast<IndexT*>(result_distances_buffer + result_buffer_size_32);
+    reinterpret_cast<IndexT*>(result_distances_buffer + result_buffer_size_padded);
   auto* __restrict__ parent_list_buffer =
     reinterpret_cast<IndexT*>(visited_hash_buffer + small_hash_size);
   auto* __restrict__ topk_ws = reinterpret_cast<std::uint32_t*>(parent_list_buffer + search_width);
@@ -180,26 +182,26 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   while (1) {
     // sort
     if constexpr (TOPK_BY_BITONIC_SORT) {
-      assert(blockDim.x >= 64);
+      assert(blockDim.x >= 2 * raft::WarpSize);
       const bool bitonic_sort_and_full_multi_warps = (max_candidates > 128) ? true : false;
 
       // reset small-hash table.
       if ((iter + 1) % small_hash_reset_interval == 0) {
         _CLK_START();
         unsigned hash_start_tid;
-        if (blockDim.x == 32) {
+        if (blockDim.x == raft::WarpSize) {
           hash_start_tid = 0;
-        } else if (blockDim.x == 64) {
+        } else if (blockDim.x == 2 * raft::WarpSize) {
           if (bitonic_sort_and_full_multi_warps || BITONIC_SORT_AND_MERGE_MULTI_WARPS) {
             hash_start_tid = 0;
           } else {
-            hash_start_tid = 32;
+            hash_start_tid = raft::WarpSize;
           }
         } else {
           if (bitonic_sort_and_full_multi_warps || BITONIC_SORT_AND_MERGE_MULTI_WARPS) {
-            hash_start_tid = 64;
+            hash_start_tid = 2 * raft::WarpSize;
           } else {
-            hash_start_tid = 32;
+            hash_start_tid = raft::WarpSize;
           }
         }
         hashmap::init(local_visited_hashmap_ptr, hash_bitlen, hash_start_tid);
@@ -258,7 +260,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     if (iter + 1 == max_iteration) { break; }
 
     // pick up next parents
-    if (threadIdx.x < 32) {
+    if (threadIdx.x < raft::WarpSize) {
       _CLK_START();
       pickup_next_parents<TOPK_BY_BITONIC_SORT, IndexT>(
         terminate_flag, parent_list_buffer, result_indices_buffer, internal_topk, search_width);
@@ -267,7 +269,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
     // restore small-hash table by putting internal-topk indices in it
     if ((iter + 1) % small_hash_reset_interval == 0) {
-      const unsigned first_tid = ((blockDim.x <= 32) ? 0 : 32);
+      const unsigned first_tid = blockDim.x <= raft::WarpSize ? 0 : raft::WarpSize;
       _CLK_START();
       hashmap_restore(
         local_visited_hashmap_ptr, hash_bitlen, result_indices_buffer, internal_topk, first_tid);
@@ -342,11 +344,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   using scan_op_t    = cub::WarpScan<unsigned>;
   auto& temp_storage = *reinterpret_cast<typename scan_op_t::TempStorage*>(smem_work_ptr);
 
-  constexpr std::uint32_t warp_size = 32;
-  if (threadIdx.x < warp_size) {
+  if (threadIdx.x < raft::WarpSize) {
     std::uint32_t num_found_valid = 0;
     for (std::uint32_t buffer_offset = 0; buffer_offset < internal_topk;
-         buffer_offset += warp_size) {
+         buffer_offset += raft::WarpSize) {
       const auto src_position = buffer_offset + threadIdx.x;
       const std::uint32_t is_valid_index =
         (result_indices_buffer[src_position] & (~index_msb_1_mask)) == invalid_index ? 0 : 1;
@@ -359,7 +360,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       }
 
       num_found_valid += new_position;
-      for (std::uint32_t offset = (warp_size >> 1); offset > 0; offset >>= 1) {
+      for (std::uint32_t offset = (raft::WarpSize >> 1); offset > 0; offset >>= 1) {
         const auto v = raft::shfl_xor(num_found_valid, offset);
         if ((threadIdx.x & offset) == 0) { num_found_valid = v; }
       }
@@ -368,7 +369,8 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     }
 
     if (num_found_valid < top_k) {
-      for (std::uint32_t i = num_found_valid + threadIdx.x; i < internal_topk; i += warp_size) {
+      for (std::uint32_t i = num_found_valid + threadIdx.x; i < internal_topk;
+           i += raft::WarpSize) {
         result_indices_buffer[i]   = invalid_index;
         result_distances_buffer[i] = utils::get_max_value<DistanceT>();
       }

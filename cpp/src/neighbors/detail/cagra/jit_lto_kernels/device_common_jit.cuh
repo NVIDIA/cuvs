@@ -12,6 +12,7 @@
 
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/operators.hpp>
+#include <raft/util/cuda_dev_essentials.cuh>
 #include <raft/util/integer_utils.hpp>
 #include <type_traits>
 
@@ -54,7 +55,7 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_nodes_jit(
   IndexT dataset_size     = smem_desc->size;
   const auto args_load    = smem_desc->args.load();
 
-  const auto max_i = raft::round_up_safe<uint32_t>(num_pickup, device::warp_size >> team_size_bits);
+  const auto max_i = raft::round_up_safe<uint32_t>(num_pickup, raft::WarpSize >> team_size_bits);
   const IndexT seed_index_limit = graph_size > 0 ? graph_size : dataset_size;
 
   for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += (blockDim.x >> team_size_bits)) {
@@ -154,10 +155,10 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_child_nodes_jit(
 
   const auto team_size_bits = smem_desc->team_size_bitshift_from_smem();
   const auto num_k          = knn_k * search_width;
-  const auto max_i          = raft::round_up_safe(num_k, device::warp_size >> team_size_bits);
-  const auto args           = smem_desc->args.load();
-  const bool lead_lane      = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
-  const uint32_t ofst       = STATIC_RESULT_POSITION ? 0 : result_position[0];
+  const auto max_i     = raft::round_up_safe<uint32_t>(num_k, raft::WarpSize >> team_size_bits);
+  const auto args      = smem_desc->args.load();
+  const bool lead_lane = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
+  const uint32_t ofst  = STATIC_RESULT_POSITION ? 0 : result_position[0];
 
   for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += blockDim.x >> team_size_bits) {
     const auto j        = i + ofst;
