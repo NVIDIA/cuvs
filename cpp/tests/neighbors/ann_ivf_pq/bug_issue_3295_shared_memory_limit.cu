@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <exception>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace cuvs::neighbors::ivf_pq {
@@ -91,23 +90,18 @@ TEST_F(ivf_pq_shared_memory_limit_test, ConcurrentSearch)
   raft::resource::sync_stream(handle);
 
   std::vector<std::string> errors(indexes.size());
-  std::vector<std::thread> threads;
+#pragma omp parallel for num_threads(indexes.size())
   for (size_t t = 0; t < indexes.size(); t++) {
-    threads.emplace_back([&, t]() {
-      try {
-        for (int i = 0; i < 50; i++) {
-          // New resources have an empty cache, so every search selects its configuration again.
-          raft::resources res;
-          search_index(res, indexes[t]);
-          search_index(res, indexes[t]);
-        }
-      } catch (const std::exception& e) {
-        errors[t] = e.what();
+    try {
+      for (int i = 0; i < 50; i++) {
+        // New resources have an empty cache, so every search selects its configuration again.
+        raft::resources res;
+        search_index(res, indexes[t]);
+        search_index(res, indexes[t]);
       }
-    });
-  }
-  for (auto& thread : threads) {
-    thread.join();
+    } catch (const std::exception& e) {
+      errors[t] = e.what();
+    }
   }
   for (const auto& error : errors) {
     EXPECT_TRUE(error.empty()) << error;
