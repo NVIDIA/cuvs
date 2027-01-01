@@ -495,16 +495,16 @@ auto compute_similarity_select(const cudaDeviceProp& dev_props,
     // Actual required shmem depens on the number of threads
     size_t smem_size = smem_size_f(n_threads);
 
-    // Make sure the kernel can get enough shmem.
-    cudaError_t cuda_status =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
-    if (cuda_status != cudaSuccess) {
-      RAFT_EXPECTS(
-        cuda_status == cudaGetLastError(),
-        "Tried to reset the expected cuda error code, but it didn't match the expectation");
-      // Failed to request enough shmem for the kernel. Skip the candidate.
+    if (smem_size > dev_props.sharedMemPerBlockOptin) {
+      // The kernel cannot get enough shmem. Skip the candidate.
       continue;
     }
+
+    // Allow the kernel to use as much shmem as the device can give. This limit is shared by all
+    // launches of the kernel, so setting it to `smem_size` would break the cached configurations
+    // that need more.
+    RAFT_CUDA_TRY(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dev_props.sharedMemPerBlockOptin));
 
     occupancy_t cur(smem_size, n_threads, kernel, dev_props);
     if (cur.blocks_per_sm <= 0) {
