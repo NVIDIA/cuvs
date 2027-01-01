@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -587,8 +587,8 @@ const std::vector<RabitqQuantizationInputs> generate_inputs_narrow()
   inputs.insert(inputs.end(), fht_960.begin(), fht_960.end());
   inputs.insert(inputs.end(), matmul_960.begin(), matmul_960.end());
   inputs.insert(inputs.end(), slow.begin(), slow.end());
-  // Fast INT8 at the single-warp cutoff and just above it.
-  inputs.push_back({1000, 256, rotator_kind::fht_kac, 7u, true});
+  // A partial final block at the warp-per-row cutoff, then the block-per-row path.
+  inputs.push_back({1003, 256, rotator_kind::fht_kac, 7u, true});
   inputs.push_back({1000, 288, rotator_kind::fht_kac, 7u, true});
   return inputs;
 }

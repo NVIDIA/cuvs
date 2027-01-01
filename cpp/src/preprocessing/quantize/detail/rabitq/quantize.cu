@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Imported from the standalone RaBitQ GPU quantizer. Behaviour unchanged
@@ -54,6 +54,21 @@ static __device__ __forceinline__ float evaluate_rescale_sample(
 }
 
 // ---------------------------------------------------------------------------
+// A short, fast INT8 row fits in one warp. Tail warps can return early, so
+// this path must never synchronize across the block.
+template <bool kWarpPerRow, int kBlockSize, int N>
+__device__ __forceinline__ void reduce_row_sums(float (&sums)[N])
+{
+  if constexpr (kWarpPerRow) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      sums[i] = raft::warpReduce(sums[i]);
+    }
+  } else {
+    blockred::blockReduceSum<kBlockSize>(sums);
+  }
+}
+
 // Fused rescale search + quantize + factor kernel (fast and non-fast paths).
 // The per-vector factors are accumulated during the final quantize loop while
 // the codes are still in registers, so no second pass over the residual and
@@ -61,7 +76,7 @@ static __device__ __forceinline__ float evaluate_rescale_sample(
 //   false: (delta, vl) via d_delta / d_vl / delta_mode
 //   true : (f_add, f_rescale, f_error) via d_centroid / d_factors
 // ---------------------------------------------------------------------------
-template <typename CodeT, int kBlockSize, bool kFullFactors>
+template <typename CodeT, int kBlockSize, bool kFullFactors, bool kWarpPerRow = false>
 __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
                                          CodeT* __restrict__ d_total_code,
                                          int N,
@@ -90,32 +105,39 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
   float* s_warp_ip  = s_abs_norm + padded_dim;
   float* s_warp_t   = s_warp_ip + kNWarps;
 
-  int vec_id = blockIdx.x;
+  constexpr int kThreadsPerRow = kWarpPerRow ? 32 : kBlockSize;
+  int warp_id                  = threadIdx.x / 32;
+  int lane_id                  = threadIdx.x % 32;
+  int vec_id                   = kWarpPerRow ? blockIdx.x * kNWarps + warp_id : blockIdx.x;
   if (vec_id >= N) return;
-
-  int warp_id = threadIdx.x / 32;
-  int lane_id = threadIdx.x % 32;
+  int row_thread = kWarpPerRow ? lane_id : threadIdx.x;
 
   const float* res = d_residual + (size_t)vec_id * padded_dim;
   CodeT* code      = d_total_code + (size_t)vec_id * padded_dim;
 
-  // norm (fused block reduction; result in every thread)
+  // Share the norm with every thread working on this row.
   float norm_sum[1] = {0.0f};
-  for (int i = threadIdx.x; i < padded_dim; i += kBlockSize)
+  for (int i = row_thread; i < padded_dim; i += kThreadsPerRow)
     norm_sum[0] += res[i] * res[i];
-  norm_sum[0]    = blockred::blockAllReduceSum<kBlockSize>(norm_sum[0]);
+  if constexpr (kWarpPerRow) {
+    norm_sum[0] = raft::warpReduce(norm_sum[0]);
+  } else {
+    norm_sum[0] = blockred::blockAllReduceSum<kBlockSize>(norm_sum[0]);
+  }
   float inv_norm = rsqrtf(norm_sum[0] + 1e-30f);
 
   float t;
 
-  if (use_fast || ex_bits == 0) {
+  if constexpr (kWarpPerRow) {
+    t = const_scaling_factor;
+  } else if (use_fast || ex_bits == 0) {
     t = use_fast ? const_scaling_factor : 1.0f;
   } else {
     // cache abs(res)*inv_norm in smem + find block max. The barrier
     // inside block_max_all also publishes the s_abs_norm writes to the
     // whole block before the sampling loops below read them.
     float local_max = 0.0f;
-    for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
+    for (int i = row_thread; i < padded_dim; i += kThreadsPerRow) {
       float val     = fabsf(res[i]) * inv_norm;
       s_abs_norm[i] = val;
       local_max     = fmaxf(local_max, val);
@@ -222,7 +244,7 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
   if constexpr (!kFullFactors) {
     // sums = { |u+cb|^2, res . (u+cb) }
     float sums[2] = {0.0f, 0.0f};
-    for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
+    for (int i = row_thread; i < padded_dim; i += kThreadsPerRow) {
       float r       = res[i];
       float abs_val = fabsf(r) * inv_norm;
       int k         = __float2int_rd(t * abs_val + kEps);
@@ -233,8 +255,8 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
       sums[0] += u * u;
       sums[1] += r * u;
     }
-    blockred::blockReduceSum<kBlockSize>(sums);
-    if (threadIdx.x == 0) {
+    reduce_row_sums<kWarpPerRow, kBlockSize>(sums);
+    if (row_thread == 0) {
       float norm_res = sqrtf(norm_sum[0]);
       float norm_ucb = sqrtf(sums[0]);
       float cos_sim  = sums[1] / (norm_res * norm_ucb + 1e-30f);
@@ -253,7 +275,7 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
   } else {
     // sums = { res . xu, cent . xu, |xu|^2 };  |res|^2 is norm_sum[0]
     float sums[3] = {0.0f, 0.0f, 0.0f};
-    for (int i = threadIdx.x; i < padded_dim; i += kBlockSize) {
+    for (int i = row_thread; i < padded_dim; i += kThreadsPerRow) {
       float r       = res[i];
       float abs_val = fabsf(r) * inv_norm;
       int k         = __float2int_rd(t * abs_val + kEps);
@@ -265,8 +287,8 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
       sums[1] += d_centroid[i] * xu_cb;
       sums[2] += xu_cb * xu_cb;
     }
-    blockred::blockReduceSum<kBlockSize>(sums);
-    if (threadIdx.x == 0) {
+    reduce_row_sums<kWarpPerRow, kBlockSize>(sums);
+    if (row_thread == 0) {
       constexpr float kEpsilon = 1.9f;
       float l2_sq              = norm_sum[0];
       float ip_resi_xucb       = sums[0];
@@ -295,16 +317,16 @@ __global__ void sa_quantize_fused_kernel(const float* __restrict__ d_residual,
 // Launcher + free-function entry points.
 // ---------------------------------------------------------------------------
 // Each kernel specialization has its own static shared memory and launch limit.
-template <typename CodeT, bool kFullFactors, int kBlockSize>
+template <typename CodeT, bool kFullFactors, bool kWarpPerRow>
 struct quantize_smem_key {};
 
 // Both output modes must reduce each row in the same order to emit identical codes.
-static bool use_single_warp(int64_t padded_dim, size_t ex_bits, bool use_fast)
+static bool use_warp_per_row(int64_t padded_dim, size_t ex_bits, bool use_fast)
 {
   return use_fast && ex_bits == 7 && padded_dim <= 256;
 }
 
-template <typename CodeT, int block = 256>
+template <typename CodeT, bool kWarpPerRow = false>
 static void launch_quantize_fused(cudaStream_t stream,
                                   const float* d_residual,
                                   size_t N,
@@ -319,34 +341,36 @@ static void launch_quantize_fused(cudaStream_t stream,
                                   float* d_delta,
                                   float* d_vl)
 {
+  constexpr int block  = 256;
   int iN               = static_cast<int>(N);
   int iD               = static_cast<int>(padded_dim);
   int iB               = static_cast<int>(ex_bits);
   constexpr int nwarps = block / 32;
+  auto const grid      = kWarpPerRow ? (N + nwarps - 1) / nwarps : N;
 
   // The kernel only reads its shared memory while searching for a per-vector scale.
   const size_t q_smem = (use_fast || ex_bits == 0) ? 0 : (padded_dim + 2 * nwarps) * sizeof(float);
-  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, false>;
+  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, false, kWarpPerRow>;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
   cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<
-    quantize_smem_key<CodeT, false, block>>(
+    quantize_smem_key<CodeT, false, kWarpPerRow>>(
     static_cast<std::uint32_t>(q_smem),
     [&]() {
-      kernel<<<iN, block, q_smem, stream>>>(d_residual,
-                                            d_total_code,
-                                            iN,
-                                            iD,
-                                            iB,
-                                            const_scaling_factor,
-                                            use_fast,
-                                            coarse_samples,
-                                            fine_samples,
-                                            d_delta,
-                                            d_vl,
-                                            delta_mode,
-                                            nullptr,
-                                            nullptr);
+      kernel<<<grid, block, q_smem, stream>>>(d_residual,
+                                              d_total_code,
+                                              iN,
+                                              iD,
+                                              iB,
+                                              const_scaling_factor,
+                                              use_fast,
+                                              coarse_samples,
+                                              fine_samples,
+                                              d_delta,
+                                              d_vl,
+                                              delta_mode,
+                                              nullptr,
+                                              nullptr);
     },
     cuda_kernel);
   RAFT_CUDA_TRY(cudaGetLastError());
@@ -393,8 +417,8 @@ void quantize_fused_on_residuals(
   int coarse_samples,
   int fine_samples)
 {
-  auto const launch = use_single_warp(residuals.extent(1), ex_bits, use_fast)
-                        ? launch_quantize_fused<uint8_t, 32>
+  auto const launch = use_warp_per_row(residuals.extent(1), ex_bits, use_fast)
+                        ? launch_quantize_fused<uint8_t, true>
                         : launch_quantize_fused<uint8_t>;
   launch(stream,
          residuals.data_handle(),
@@ -411,7 +435,7 @@ void quantize_fused_on_residuals(
          vl.data_handle());
 }
 
-template <typename CodeT, int block = 256>
+template <typename CodeT, bool kWarpPerRow = false>
 static void launch_quantize_full(cudaStream_t stream,
                                  const float* d_residual,
                                  const float* d_centroid,
@@ -425,34 +449,36 @@ static void launch_quantize_full(cudaStream_t stream,
                                  CodeT* d_total_code,
                                  float* d_factors)
 {
+  constexpr int block  = 256;
   int iN               = static_cast<int>(N);
   int iD               = static_cast<int>(padded_dim);
   int iB               = static_cast<int>(ex_bits);
   constexpr int nwarps = block / 32;
+  auto const grid      = kWarpPerRow ? (N + nwarps - 1) / nwarps : N;
 
   // The kernel only reads its shared memory while searching for a per-vector scale.
   const size_t q_smem = (use_fast || ex_bits == 0) ? 0 : (padded_dim + 2 * nwarps) * sizeof(float);
-  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, true>;
+  auto kernel         = &sa_quantize_fused_kernel<CodeT, block, true, kWarpPerRow>;
   cudaKernel_t cuda_kernel;
   RAFT_CUDA_TRY(cudaGetKernel(&cuda_kernel, reinterpret_cast<const void*>(kernel)));
   cuvs::neighbors::detail::safely_launch_kernel_with_smem_size<
-    quantize_smem_key<CodeT, true, block>>(
+    quantize_smem_key<CodeT, true, kWarpPerRow>>(
     static_cast<std::uint32_t>(q_smem),
     [&]() {
-      kernel<<<iN, block, q_smem, stream>>>(d_residual,
-                                            d_total_code,
-                                            iN,
-                                            iD,
-                                            iB,
-                                            const_scaling_factor,
-                                            use_fast,
-                                            coarse_samples,
-                                            fine_samples,
-                                            nullptr,
-                                            nullptr,
-                                            0,
-                                            d_centroid,
-                                            d_factors);
+      kernel<<<grid, block, q_smem, stream>>>(d_residual,
+                                              d_total_code,
+                                              iN,
+                                              iD,
+                                              iB,
+                                              const_scaling_factor,
+                                              use_fast,
+                                              coarse_samples,
+                                              fine_samples,
+                                              nullptr,
+                                              nullptr,
+                                              0,
+                                              d_centroid,
+                                              d_factors);
     },
     cuda_kernel);
   RAFT_CUDA_TRY(cudaGetLastError());
@@ -496,8 +522,8 @@ void quantize_full_on_residuals(
   int coarse_samples,
   int fine_samples)
 {
-  auto const launch = use_single_warp(residuals.extent(1), ex_bits, use_fast)
-                        ? launch_quantize_full<uint8_t, 32>
+  auto const launch = use_warp_per_row(residuals.extent(1), ex_bits, use_fast)
+                        ? launch_quantize_full<uint8_t, true>
                         : launch_quantize_full<uint8_t>;
   launch(stream,
          residuals.data_handle(),
