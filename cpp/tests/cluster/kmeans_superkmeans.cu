@@ -110,6 +110,31 @@ void reference_superkmeans(const std::vector<float>& X,
   assign();
 }
 
+/** The mean of each cluster's rows under `labels`; an empty cluster keeps its `start` centroid. */
+std::vector<float> cluster_means(const std::vector<float>& X,
+                                 int64_t n_rows,
+                                 int64_t dim,
+                                 const std::vector<uint32_t>& labels,
+                                 std::vector<float> start)
+{
+  const int64_t n_clusters = int64_t(start.size()) / dim;
+  std::vector<double> sums(n_clusters * dim, 0.0);
+  std::vector<int64_t> sizes(n_clusters, 0);
+  for (int64_t r = 0; r < n_rows; r++) {
+    sizes[labels[r]]++;
+    for (int64_t j = 0; j < dim; j++) {
+      sums[int64_t(labels[r]) * dim + j] += X[r * dim + j];
+    }
+  }
+  for (int64_t c = 0; c < n_clusters; c++) {
+    if (sizes[c] == 0) { continue; }
+    for (int64_t j = 0; j < dim; j++) {
+      start[c * dim + j] = float(sums[c * dim + j] / sizes[c]);
+    }
+  }
+  return start;
+}
+
 /** Well separated blobs as T, and the same values as float on the host. */
 template <typename T>
 auto make_data(raft::handle_t& handle, std::vector<float>& host)
@@ -188,8 +213,11 @@ TEST(KmeansSuperKMeans, FitAndPredict)
 {
   raft::handle_t handle;
 
-  // Half values are exact in TF32 and one iteration assigns against the start rows, so the start
-  // rows, the assignment and the update must match the reference.
+  // Half values are exact in TF32 and one iteration assigns against the start rows. A row almost
+  // equidistant from two start rows drawn from one blob can take either label under float
+  // rounding, and moving one row shifts its centroids far beyond a tight tolerance. So the labels
+  // are compared with the reference up to a few rows, and the update with the means of the rows
+  // under the assignment to the start rows.
   {
     std::vector<float> h_X, centroids, ref_centroids;
     std::vector<uint32_t> labels, ref_labels;
@@ -205,19 +233,28 @@ TEST(KmeansSuperKMeans, FitAndPredict)
       }
       throw;
     }
+    const auto start = start_centroids(
+      handle, h_X, cuvs::cluster::kmeans::experimental::superkmeans_params{}.rng_state.seed);
     reference_superkmeans(
-      h_X,
-      kRows,
-      kDim,
-      kClusters,
-      1,
-      start_centroids(
-        handle, h_X, cuvs::cluster::kmeans::experimental::superkmeans_params{}.rng_state.seed),
-      ref_centroids,
-      ref_labels,
-      ref_inertia);
-    ASSERT_TRUE(
-      cuvs::hostVecMatch(ref_centroids, centroids, cuvs::CompareApproxNoScaling<float>(1e-5f)));
+      h_X, kRows, kDim, kClusters, 1, start, ref_centroids, ref_labels, ref_inertia);
+
+    cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
+    auto d_start        = raft::make_device_matrix<float, int64_t>(handle, kClusters, kDim);
+    auto d_start_labels = raft::make_device_vector<uint32_t, int64_t>(handle, kRows);
+    raft::copy(d_start.data_handle(), start.data(), start.size(), stream);
+    cuvs::cluster::kmeans::experimental::predict(
+      handle,
+      cuvs::cluster::kmeans::experimental::superkmeans_params{},
+      raft::make_const_mdspan(X.view()),
+      raft::make_const_mdspan(d_start.view()),
+      d_start_labels.view());
+    std::vector<uint32_t> start_labels(kRows);
+    raft::copy(start_labels.data(), d_start_labels.data_handle(), kRows, stream);
+    raft::resource::sync_stream(handle);
+    ASSERT_TRUE(cuvs::hostVecMatch(cluster_means(h_X, kRows, kDim, start_labels, start),
+                                   centroids,
+                                   cuvs::CompareApproxNoScaling<float>(1e-5f)));
+
     int64_t same_label = 0;
     for (int64_t r = 0; r < kRows; r++) {
       same_label += labels[r] == ref_labels[r];
