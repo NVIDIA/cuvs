@@ -930,5 +930,13 @@ INSTANTIATE_TEST_CASE_P(ConnectComponentsEdgesTest,
                         ConnectComponentsEdgesTestF_Int,
                         ::testing::ValuesIn(mr_fix_conn_inputsf2));
 
+TEST(ConnectComponentsBatch, RowBatchSizeFitsIntIndexing)
+{
+  using cuvs::sparse::neighbors::detail::cap_row_batch_size;
+  EXPECT_EQ(cap_row_batch_size(4096, 524287), 4096u);
+  EXPECT_EQ(cap_row_batch_size(4096, 524288), 4095u);
+  EXPECT_EQ(cap_row_batch_size(4096, 629687), 3410u);
+}
+
 };  // namespace sparse
 };  // end namespace cuvs

@@ -265,6 +265,15 @@ struct LookupColorOp {
 };
 
 /**
+ * Largest row batch, up to row_batch_size, whose `row_batch_size x n_components` adjacency matrix
+ * can be indexed with `int`.
+ */
+inline size_t cap_row_batch_size(size_t row_batch_size, size_t n_components)
+{
+  return std::min<size_t>(row_batch_size, std::numeric_limits<int>::max() / n_components);
+}
+
+/**
  * Compute the cross-component 1-nearest neighbors for each row in X using
  * the given array of components
  * @tparam value_idx
@@ -331,9 +340,10 @@ void perform_1nn(raft::resources const& handle,
     raft::make_device_matrix_view<const value_t, value_idx, raft::row_major>(X, n_rows, n_cols),
     x_norm.view());
 
-  auto adj     = raft::make_device_matrix<bool, value_idx>(handle, row_batch_size, n_components);
-  using OutT   = raft::KeyValuePair<value_idx, value_t>;
-  using ParamT = cuvs::distance::masked_l2_nn_params<red_op, red_op>;
+  row_batch_size = cap_row_batch_size(row_batch_size, n_components);
+  auto adj       = raft::make_device_matrix<bool, value_idx>(handle, row_batch_size, n_components);
+  using OutT     = raft::KeyValuePair<value_idx, value_t>;
+  using ParamT   = cuvs::distance::masked_l2_nn_params<red_op, red_op>;
 
   bool apply_sqrt      = true;
   bool init_out_buffer = true;
@@ -354,14 +364,15 @@ void perform_1nn(raft::resources const& handle,
       x_norm.data_handle() + batch_offset, rows_per_batch);
 
     auto mask_op = [colors,
-                    n_components = raft::util::FastIntDiv(n_components),
-                    batch_offset] __device__(value_idx idx) {
+                    n_components = raft::util::FastIntDiv<int64_t>(n_components),
+                    batch_offset] __device__(int64_t idx) {
       value_idx row = idx / n_components;
       value_idx col = idx % n_components;
       return colors[batch_offset + row] != col;
     };
 
-    auto adj_vector_view = raft::make_device_vector_view<bool, value_idx>(
+    // int64_t: raft's map kernel overflows an int length close to INT_MAX
+    auto adj_vector_view = raft::make_device_vector_view<bool, int64_t>(
       adj.data_handle(), rows_per_batch * n_components);
 
     raft::linalg::map_offset(handle, adj_vector_view, mask_op);
